@@ -1,0 +1,2519 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Shenzhen Night Market — Voxel Diorama</title>
+  <style>
+    * {
+      margin: 0;
+      padding: 0;
+      box-sizing: border-box;
+      user-select: none;
+    }
+    html, body {
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background-color: #04060c;
+    }
+    canvas {
+      display: block;
+      width: 100vw;
+      height: 100vh;
+    }
+  </style>
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+        "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"
+      }
+    }
+  </script>
+</head>
+<body>
+<script type="module">
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
+import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
+import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
+import { ShaderPass } from 'three/addons/postprocessing/ShaderPass.js';
+import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
+import { Reflector } from 'three/addons/objects/Reflector.js';
+
+// ============================================================================
+// 1. DETERMINISTIC PRNG & MATH HELPERS
+// ============================================================================
+let _seed = 1337420;
+function rand() {
+  _seed = (_seed * 1664525 + 1013904223) >>> 0;
+  return _seed / 4294967296;
+}
+function randRange(min, max) {
+  return min + rand() * (max - min);
+}
+function pick(arr) {
+  return arr[Math.floor(rand() * arr.length)];
+}
+function hash3(x, y, z) {
+  let n = Math.imul(x | 0, 374761393) + Math.imul(y | 0, 668265263) + Math.imul(z | 0, 2147483647);
+  n = (n ^ (n >>> 13)) >>> 0;
+  n = Math.imul(n, 1274126177) >>> 0;
+  return ((n ^ (n >>> 16)) >>> 0) / 4294967296;
+}
+function clamp(v, lo, hi) {
+  return Math.max(lo, Math.min(hi, v));
+}
+function lerp(a, b, t) {
+  return a + (b - a) * t;
+}
+function wrapU(u) {
+  if (!Number.isFinite(u)) return 0.0;
+  let r = u % 1.0;
+  if (r < 0) r += 1.0;
+  if (r >= 1.0) r = 0.0;
+  return Math.min(r, 0.999999);
+}
+
+// ============================================================================
+// 2. SCENE, RENDERER & CAMERA SETUP
+// ============================================================================
+const renderer = new THREE.WebGLRenderer({
+  antialias: true,
+  powerPreference: 'high-performance'
+});
+renderer.setSize(window.innerWidth, window.innerHeight);
+renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.12;
+document.body.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x050914);
+scene.fog = new THREE.FogExp2(0x060b18, 0.0018);
+
+const camera = new THREE.PerspectiveCamera(
+  46,
+  window.innerWidth / window.innerHeight,
+  0.5,
+  500
+);
+
+const controls = new OrbitControls(camera, renderer.domElement);
+controls.enableDamping = true;
+controls.dampingFactor = 0.06;
+controls.maxDistance = 240;
+controls.minDistance = 4;
+controls.maxPolarAngle = Math.PI * 0.49;
+controls.enabled = false; // Cinematic mode by default (no UI)
+
+// ============================================================================
+// 3. VOXEL STORAGE, PALETTE & BOUNCE LIGHT RADIANCE CACHE
+// ============================================================================
+const MAT_MATTE = 0;
+const MAT_WET = 1;
+const MAT_EMISSIVE = 2;
+const MAT_GLASS = 3;
+
+const WORLD_MIN_X = -62, WORLD_MAX_X = 62;
+const WORLD_MIN_Y = -8,  WORLD_MAX_Y = 135;
+const WORLD_MIN_Z = -54, WORLD_MAX_Z = 54;
+const SIZE_X = WORLD_MAX_X - WORLD_MIN_X + 1;
+const SIZE_Y = WORLD_MAX_Y - WORLD_MIN_Y + 1;
+
+const voxelMap = new Map();
+const extraCubes = [];
+const virtualEmitters = [];
+
+function vKey(x, y, z) {
+  const ix = (x - WORLD_MIN_X) | 0;
+  const iy = (y - WORLD_MIN_Y) | 0;
+  const iz = (z - WORLD_MIN_Z) | 0;
+  return ix + iy * SIZE_X + iz * SIZE_X * SIZE_Y;
+}
+
+function inBounds(x, y, z) {
+  return (
+    x >= WORLD_MIN_X && x <= WORLD_MAX_X &&
+    y >= WORLD_MIN_Y && y <= WORLD_MAX_Y &&
+    z >= WORLD_MIN_Z && z <= WORLD_MAX_Z
+  );
+}
+
+const _tmpColor = new THREE.Color();
+function jitterColor(hex, amt = 0.03, x = 0, y = 0, z = 0) {
+  _tmpColor.setHex(hex);
+  const h = (hash3(x, y, z) - 0.5) * 2.0 * amt;
+  _tmpColor.r = clamp(_tmpColor.r + h, 0, 1);
+  _tmpColor.g = clamp(_tmpColor.g + h, 0, 1);
+  _tmpColor.b = clamp(_tmpColor.b + h, 0, 1);
+  return _tmpColor.getHex();
+}
+
+function setVoxel(x, y, z, colorHex, mat = MAT_MATTE, jitter = 0.025, emissiveBoost = 1.0) {
+  const ix = Math.round(x);
+  const iy = Math.round(y);
+  const iz = Math.round(z);
+  if (!inBounds(ix, iy, iz)) return;
+  const finalColor = jitter > 0 ? jitterColor(colorHex, jitter, ix, iy, iz) : colorHex;
+  voxelMap.set(vKey(ix, iy, iz), {
+    x: ix,
+    y: iy,
+    z: iz,
+    color: finalColor,
+    mat,
+    emissiveBoost
+  });
+}
+
+function delVoxel(x, y, z) {
+  const ix = Math.round(x);
+  const iy = Math.round(y);
+  const iz = Math.round(z);
+  if (!inBounds(ix, iy, iz)) return;
+  voxelMap.delete(vKey(ix, iy, iz));
+}
+
+function getVoxel(x, y, z) {
+  const ix = Math.round(x);
+  const iy = Math.round(y);
+  const iz = Math.round(z);
+  if (!inBounds(ix, iy, iz)) return undefined;
+  return voxelMap.get(vKey(ix, iy, iz));
+}
+
+function fillBox(x0, y0, z0, x1, y1, z1, colorHex, mat = MAT_MATTE, jitter = 0.025, emissiveBoost = 1.0) {
+  const minX = Math.min(x0, x1), maxX = Math.max(x0, x1);
+  const minY = Math.min(y0, y1), maxY = Math.max(y0, y1);
+  const minZ = Math.min(z0, z1), maxZ = Math.max(z0, z1);
+  for (let y = minY; y <= maxY; y++) {
+    for (let z = minZ; z <= maxZ; z++) {
+      for (let x = minX; x <= maxX; x++) {
+        setVoxel(x, y, z, colorHex, mat, jitter, emissiveBoost);
+      }
+    }
+  }
+}
+
+function clearBox(x0, y0, z0, x1, y1, z1) {
+  const minX = Math.min(x0, x1), maxX = Math.max(x0, x1);
+  const minY = Math.min(y0, y1), maxY = Math.max(y0, y1);
+  const minZ = Math.min(z0, z1), maxZ = Math.max(z0, z1);
+  for (let y = minY; y <= maxY; y++) {
+    for (let z = minZ; z <= maxZ; z++) {
+      for (let x = minX; x <= maxX; x++) {
+        delVoxel(x, y, z);
+      }
+    }
+  }
+}
+
+function addExtraCube(x, y, z, sx, sy, sz, colorHex, mat = MAT_MATTE, emissiveBoost = 1.0, rx = 0, ry = 0, rz = 0) {
+  extraCubes.push({ x, y, z, sx, sy, sz, color: colorHex, mat, emissiveBoost, rx, ry, rz });
+}
+
+function addVirtualEmitter(x, y, z, colorHex, radius = 15, intensity = 0.85) {
+  const c = new THREE.Color(colorHex);
+  virtualEmitters.push({
+    x, y, z,
+    r: c.r, g: c.g, b: c.b,
+    radius,
+    radiusSq: radius * radius,
+    intensity
+  });
+}
+
+// ============================================================================
+// 4. PIXEL-ART CHINESE GLYPHS & NEON ICON MATRICES (7x7)
+// ============================================================================
+const GLYPHS_7X7 = {
+  SHEN: [ // 深
+    "1011111",
+    "0101001",
+    "1001010",
+    "0111111",
+    "1000100",
+    "1001110",
+    "1010101"
+  ],
+  ZHEN: [ // 圳
+    "0101011",
+    "1111011",
+    "0101011",
+    "0101011",
+    "0101011",
+    "1111011",
+    "0010011"
+  ],
+  YE: [ // 夜
+    "0001000",
+    "1111111",
+    "0101100",
+    "0101010",
+    "1101101",
+    "0100110",
+    "0101001"
+  ],
+  SHI: [ // 市
+    "0001000",
+    "1111111",
+    "0001000",
+    "0111110",
+    "0101010",
+    "0101010",
+    "0001000"
+  ],
+  SHAO: [ // 烧
+    "0100100",
+    "0101111",
+    "1110101",
+    "0101110",
+    "0100100",
+    "1011111",
+    "1001001"
+  ],
+  KAO: [ // 烤
+    "0100100",
+    "0101111",
+    "1110101",
+    "0101111",
+    "0100100",
+    "1010111",
+    "1000010"
+  ],
+  CHA: [ // 茶
+    "0110110",
+    "1111111",
+    "0011100",
+    "0101010",
+    "1011101",
+    "0001000",
+    "0101010"
+  ],
+  MIAN: [ // 面
+    "1111111",
+    "0001000",
+    "1111111",
+    "1010101",
+    "1011101",
+    "1010101",
+    "1111111"
+  ],
+  SHI_FOOD: [ // 食
+    "0001000",
+    "0010100",
+    "0101010",
+    "1011101",
+    "0011100",
+    "0010010",
+    "0011001"
+  ],
+  XIANG: [ // 香
+    "0111110",
+    "0001000",
+    "1111111",
+    "0111110",
+    "0111110",
+    "0100010",
+    "0111110"
+  ],
+  GANG: [ // 港
+    "1001010",
+    "0111111",
+    "0001010",
+    "1011111",
+    "0101110",
+    "0101010",
+    "1001111"
+  ],
+  BING: [ // 冰
+    "0001000",
+    "1001001",
+    "0101110",
+    "0011100",
+    "1011010",
+    "0101001",
+    "0001000"
+  ],
+  DANG: [ // 当
+    "0001000",
+    "1001001",
+    "0101010",
+    "1111111",
+    "0000001",
+    "1111111",
+    "1111111"
+  ],
+  DIAN: [ // 电
+    "0001000",
+    "1111111",
+    "1001001",
+    "1111111",
+    "1001001",
+    "1111111",
+    "0001111"
+  ],
+  JIU: [ // 酒
+    "1011111",
+    "0100100",
+    "1011111",
+    "0110101",
+    "0011111",
+    "1010001",
+    "0111111"
+  ],
+  ZHOU: [ // 粥
+    "1101011",
+    "0101001",
+    "1101111",
+    "1011101",
+    "1101011",
+    "0101001",
+    "1101011"
+  ],
+  N24: [ // 24
+    "1110101",
+    "0010101",
+    "1110111",
+    "1000001",
+    "1110001",
+    "0000000",
+    "1111111"
+  ],
+  BOWL: [
+    "0101010",
+    "1010100",
+    "0000000",
+    "1111111",
+    "0111110",
+    "0011100",
+    "0111110"
+  ],
+  FISH: [
+    "0011000",
+    "0111101",
+    "1011111",
+    "1111101",
+    "0111101",
+    "0011000",
+    "0000000"
+  ]
+};
+
+// ============================================================================
+// 5. DIORAMA BASE, WET STREET, PUDDLES & UNDERGROUND DETAILS
+// ============================================================================
+const puddleZones = [
+  { x: -24, z: 3.5, rx: 12, rz: 5.5 },
+  { x: 4,   z: 4.0, rx: 14, rz: 6.5 },
+  { x: 30,  z: 3.0, rx: 11, rz: 5.0 },
+  { x: 2,   z: -14, rx: 7.5, rz: 10 },
+  { x: 2,   z: -32, rx: 7.0, rz: 9.0 },
+  { x: 0,   z: 24,  rx: 15, rz: 9.0 },
+  { x: -34, z: 6.0, rx: 8,  rz: 4.5 }
+];
+
+function isInPuddle(x, z) {
+  for (const p of puddleZones) {
+    const dx = (x - p.x) / p.rx;
+    const dz = (z - p.z) / p.rz;
+    const d = dx * dx + dz * dz + (hash3(x, 0, z) - 0.5) * 0.25;
+    if (d < 1.0) return true;
+  }
+  return false;
+}
+
+function isMainRoad(x, z) {
+  if (z >= -2 && z <= 11 && x >= -56 && x <= 56) return true;
+  if (x >= -9 && x <= 13 && z >= -46 && z <= -2) return true;
+  if (x >= -24 && x <= 26 && z >= 11 && z <= 46) return true;
+  return false;
+}
+
+function isSidewalk(x, z) {
+  if (isMainRoad(x, z)) return false;
+  if (z >= -6 && z <= 14 && x >= -56 && x <= 56) return true;
+  if (x >= -12 && x <= 16 && z >= -46 && z <= -2) return true;
+  if (x >= -28 && x <= 30 && z >= 11 && z <= 48) return true;
+  return false;
+}
+
+function buildDioramaBaseAndStreets() {
+  for (let y = -8; y <= -1; y++) {
+    for (let z = -50; z <= 50; z++) {
+      for (let x = -58; x <= 58; x++) {
+        const isOuterShell =
+          x <= -56 || x >= 56 || z <= -48 || z >= 48 || y === -8 || y === -1;
+        if (!isOuterShell) continue;
+
+        let col = 0x141926;
+        if (y === -8) col = 0x0c0f18;
+        else if (y === -1) col = 0x22293a;
+        else if ((x === -58 || x === 58) && (z === -50 || z === 50)) {
+          col = 0x2e384f;
+        }
+        setVoxel(x, y, z, col, MAT_MATTE, 0.015);
+      }
+    }
+  }
+
+  // Exposed underground storm drain cutaway on South plinth wall
+  clearBox(-3, -6, 48, 3, -3, 50);
+  fillBox(-4, -7, 48, 4, -7, 50, 0x242c3d, MAT_WET, 0.02);
+  fillBox(-3, -6, 48, 3, -6, 50, 0x0e4466, MAT_WET, 0.03);
+  for (let x = -2; x <= 2; x += 2) {
+    fillBox(x, -5, 50, x, -3, 50, 0x434e61, MAT_WET, 0.01);
+  }
+  for (const sideX of [-58, 58]) {
+    fillBox(sideX, -4, -14, sideX, -4, 18, 0xd46224, MAT_WET, 0.02);
+    fillBox(sideX, -5, -20, sideX, -5, 10, 0x28749c, MAT_WET, 0.02);
+  }
+
+  for (let z = -49; z <= 49; z++) {
+    for (let x = -57; x <= 57; x++) {
+      if (isMainRoad(x, z)) {
+        const puddle = isInPuddle(x, z);
+        let col = puddle ? 0x0d1320 : 0x1a202e;
+
+        // Crosswalk stripes at central market intersection
+        if (x >= -15 && x <= -11 && z >= 0 && z <= 9 && (z % 2 === 0)) {
+          col = puddle ? 0x7e8ba3 : 0xb0bcd0;
+        }
+        if (x >= 15 && x <= 19 && z >= 0 && z <= 9 && (z % 2 === 0)) {
+          col = puddle ? 0x7e8ba3 : 0xb0bcd0;
+        }
+        // Dashed yellow center line
+        if (z === 4 && Math.abs(x) > 21 && Math.abs(x % 8) < 4) {
+          col = 0xd49b24;
+        }
+        // Cobblestone texture in North alley & South plaza
+        if ((z < -2 || z > 12) && ((x + z) % 3 === 0)) {
+          col = puddle ? 0x101726 : 0x22293b;
+        }
+        if ((z === -2 || z === 11) && (x % 16 === 0)) {
+          col = 0x354054;
+        }
+
+        setVoxel(x, 0, z, col, MAT_WET, puddle ? 0.01 : 0.025);
+      } else if (isSidewalk(x, z)) {
+        setVoxel(x, 0, z, 0x252b3b, MAT_MATTE, 0.02);
+        const isCurb =
+          isMainRoad(x + 1, z) || isMainRoad(x - 1, z) ||
+          isMainRoad(x, z + 1) || isMainRoad(x, z - 1);
+        let tileCol = ((x + z) % 2 === 0) ? 0x343d52 : 0x2c3446;
+        if (isCurb) {
+          tileCol = (Math.abs(x + z) % 6 === 0) ? 0x455066 : 0x525e78;
+        }
+        if ((z === -4 || z === 13) && x >= -50 && x <= 50 && (x < -12 || x > 16)) {
+          tileCol = 0xc49727;
+        }
+        setVoxel(x, 1, z, tileCol, MAT_WET, 0.02);
+      } else {
+        setVoxel(x, 0, z, 0x1c212e, MAT_MATTE, 0.02);
+        setVoxel(x, 1, z, 0x252c3c, MAT_MATTE, 0.02);
+      }
+    }
+  }
+}
+
+// ============================================================================
+// 6. ARCHITECTURAL BLOCKS: SHOPFRONTS, ROOFTOP GARDENS & RESIDENTIAL TOWERS
+// ============================================================================
+const acFans = [];
+function buildACUnit(x, y, z, facing = 'Z+') {
+  if (facing === 'Z+' || facing === 'Z-') {
+    const dz = facing === 'Z+' ? 1 : -1;
+    fillBox(x, y, z, x + 2, y + 1, z, 0xa8b2bf, MAT_WET, 0.02);
+    setVoxel(x + 2, y, z, 0x454e5e, MAT_MATTE, 0.02);
+    addExtraCube(x + 0.7, y + 0.5, z + dz * 0.55, 0.85, 0.85, 0.12, 0x1a202c, MAT_MATTE);
+    acFans.push({ x: x + 0.7, y: y + 0.5, z: z + dz * 0.62, axis: 'z' });
+    addExtraCube(x + 0.1, y - 0.3, z, 0.15, 0.6, 0.8, 0x3a404d, MAT_WET);
+    addExtraCube(x + 1.9, y - 0.3, z, 0.15, 0.6, 0.8, 0x3a404d, MAT_WET);
+  } else {
+    const dx = facing === 'X+' ? 1 : -1;
+    fillBox(x, y, z, x, y + 1, z + 2, 0xa8b2bf, MAT_WET, 0.02);
+    setVoxel(x, y, z + 2, 0x454e5e, MAT_MATTE, 0.02);
+    addExtraCube(x + dx * 0.55, y + 0.5, z + 0.7, 0.12, 0.85, 0.85, 0x1a202c, MAT_MATTE);
+    acFans.push({ x: x + dx * 0.62, y: y + 0.5, z: z + 0.7, axis: 'x' });
+  }
+}
+
+function buildWindowCage(x0, y0, z, width, height, facingZ = 1) {
+  const cageZ = z + facingZ;
+  for (let x = x0; x < x0 + width; x++) {
+    addExtraCube(x, y0 - 0.35, cageZ - facingZ * 0.2, 0.9, 0.15, 0.7, 0x526078, MAT_WET);
+    if (x % 2 === 0) {
+      addExtraCube(x, y0 + height * 0.5 - 0.5, cageZ, 0.12, height, 0.12, 0x62738c, MAT_WET);
+    }
+  }
+  addExtraCube(x0 + (width - 1) * 0.5, y0 + height - 0.5, cageZ - facingZ * 0.2, width, 0.15, 0.7, 0x526078, MAT_WET);
+  for (let x = x0 + 1; x < x0 + width - 1; x += 2) {
+    if (rand() < 0.65) {
+      setVoxel(x, y0, cageZ, 0x8a4b2f, MAT_MATTE, 0.03);
+      setVoxel(x, y0 + 1, cageZ, pick([0x2e854c, 0x3d9958, 0x266e3e]), MAT_MATTE, 0.05);
+    } else {
+      const shirtCol = pick([0xe04f5f, 0x3b88c4, 0xf0be4d, 0x62b886, 0xe2e8f0]);
+      addExtraCube(x, y0 + 1.2, cageZ, 0.7, 1.4, 0.25, shirtCol, MAT_MATTE);
+    }
+  }
+}
+
+function buildUrbanShopBlock({
+  x0, z0, x1, z1, height,
+  wallColor, trimColor, pillarColor,
+  frontSouth = true, frontEast = false, frontWest = false
+}) {
+  const minX = Math.min(x0, x1), maxX = Math.max(x0, x1);
+  const minZ = Math.min(z0, z1), maxZ = Math.max(z0, z1);
+
+  for (let y = 2; y <= height; y++) {
+    const isFloorLedge = (y === 9 || y === 17 || y === 25 || y === height);
+    for (let z = minZ; z <= maxZ; z++) {
+      for (let x = minX; x <= maxX; x++) {
+        const onBoundary = (x === minX || x === maxX || z === minZ || z === maxZ);
+        if (!onBoundary && y < height) continue;
+
+        let col = wallColor;
+        if (isFloorLedge) col = trimColor;
+        else if ((x === minX || x === maxX) && (z === minZ || z === maxZ)) col = pillarColor;
+        else if ((x + y) % 5 === 0) col = jitterColor(wallColor, 0.04, x, y, z);
+
+        setVoxel(x, y, z, col, (y <= 10 || isFloorLedge) ? MAT_WET : MAT_MATTE, 0.025);
+      }
+    }
+  }
+
+  if (frontSouth) {
+    for (let bayX = minX + 2; bayX <= maxX - 8; bayX += 10) {
+      const bw = Math.min(8, maxX - 2 - bayX);
+      if (bw < 5) continue;
+      clearBox(bayX, 2, maxZ - 4, bayX + bw, 7, maxZ);
+      for (let ix = bayX; ix <= bayX + bw; ix++) {
+        for (let iz = maxZ - 4; iz <= maxZ; iz++) {
+          setVoxel(ix, 1, iz, ((ix + iz) % 2 === 0) ? 0x544a43 : 0x3f3833, MAT_WET, 0.02);
+        }
+      }
+      const bayLightCol = pick([0xffaa44, 0xff8833, 0xffcc66, 0xff6644, 0x55ddff]);
+      fillBox(bayX, 2, maxZ - 4, bayX + bw, 7, maxZ - 4, 0x3b2c24, MAT_MATTE, 0.02);
+      fillBox(bayX + 1, 5, maxZ - 4, bayX + bw - 1, 6, maxZ - 4, bayLightCol, MAT_EMISSIVE, 0.01, 1.3);
+      fillBox(bayX + 1, 7, maxZ - 2, bayX + bw - 1, 7, maxZ - 2, 0xffd288, MAT_EMISSIVE, 0.01, 1.4);
+      addVirtualEmitter(bayX + bw * 0.5, 5, maxZ - 1, bayLightCol, 15, 0.95);
+
+      fillBox(bayX + 1, 2, maxZ - 1, bayX + bw - 2, 3, maxZ - 1, 0x7a3e26, MAT_MATTE, 0.02);
+      fillBox(bayX + 1, 4, maxZ - 1, bayX + bw - 2, 4, maxZ - 1, 0xc8b8a6, MAT_WET, 0.02);
+      for (let gx = bayX + 1; gx <= bayX + bw - 3; gx += 2) {
+        setVoxel(gx, 5, maxZ - 1, pick([0xd45522, 0xe89928, 0x44cc88]), MAT_MATTE, 0.03);
+      }
+      fillBox(bayX, 8, maxZ, bayX + bw, 8, maxZ, 0x354157, MAT_WET, 0.02);
+    }
+  }
+
+  if (frontEast) {
+    for (let bayZ = minZ + 3; bayZ <= maxZ - 8; bayZ += 10) {
+      const bz = Math.min(7, maxZ - 2 - bayZ);
+      if (bz < 4) continue;
+      clearBox(maxX - 3, 2, bayZ, maxX, 7, bayZ + bz);
+      const bayLightCol = pick([0xff9933, 0x44eeff, 0xff5577, 0xffbb55]);
+      fillBox(maxX - 3, 2, bayZ, maxX - 3, 7, bayZ + bz, 0x2d2624, MAT_MATTE, 0.02);
+      fillBox(maxX - 3, 5, bayZ + 1, maxX - 3, 6, bayZ + bz - 1, bayLightCol, MAT_EMISSIVE, 0.01, 1.3);
+      fillBox(maxX - 1, 7, bayZ + 1, maxX - 1, 7, bayZ + bz - 1, 0xffcc77, MAT_EMISSIVE, 0.01, 1.4);
+      addVirtualEmitter(maxX - 1, 5, bayZ + bz * 0.5, bayLightCol, 14, 0.9);
+      fillBox(maxX - 1, 2, bayZ + 1, maxX - 1, 3, bayZ + bz - 2, 0x6b3a24, MAT_MATTE, 0.02);
+    }
+  }
+
+  if (frontWest) {
+    for (let bayZ = minZ + 3; bayZ <= maxZ - 8; bayZ += 10) {
+      const bz = Math.min(7, maxZ - 2 - bayZ);
+      if (bz < 4) continue;
+      clearBox(minX, 2, bayZ, minX + 3, 7, bayZ + bz);
+      const bayLightCol = pick([0x22eeff, 0xffaa44, 0xff4488, 0xffee66]);
+      fillBox(minX + 3, 2, bayZ, minX + 3, 7, bayZ + bz, 0x262936, MAT_MATTE, 0.02);
+      fillBox(minX + 3, 5, bayZ + 1, minX + 3, 6, bayZ + bz - 1, bayLightCol, MAT_EMISSIVE, 0.01, 1.3);
+      fillBox(minX + 1, 7, bayZ + 1, minX + 1, 7, bayZ + bz - 1, 0xffdd99, MAT_EMISSIVE, 0.01, 1.4);
+      addVirtualEmitter(minX + 1, 5, bayZ + bz * 0.5, bayLightCol, 14, 0.9);
+      fillBox(minX + 1, 2, bayZ + 1, minX + 1, 3, bayZ + bz - 2, 0x3b485c, MAT_WET, 0.02);
+    }
+  }
+
+  const floors = [11, 19];
+  for (const fy of floors) {
+    if (fy + 4 >= height) continue;
+    for (let wx = minX + 3; wx <= maxX - 6; wx += 7) {
+      const lit = rand() < 0.78;
+      const winCol = lit
+        ? pick([0xffb85c, 0xff9442, 0xffe099, 0x66d4ff, 0xff77aa])
+        : 0x1a2233;
+      fillBox(wx, fy, maxZ, wx + 3, fy + 3, maxZ, winCol, lit ? MAT_EMISSIVE : MAT_GLASS, 0.02, lit ? 1.18 : 1.0);
+      if (lit && rand() < 0.5) addVirtualEmitter(wx + 1.5, fy + 1.5, maxZ + 1, winCol, 10, 0.5);
+      if (rand() < 0.65) buildWindowCage(wx, fy, maxZ, 4, 4, 1);
+      if (rand() < 0.75) buildACUnit(wx + 4, fy + 1, maxZ + 1, 'Z+');
+    }
+    for (let wz = minZ + 3; wz <= maxZ - 6; wz += 7) {
+      if (frontEast) {
+        const lit = rand() < 0.75;
+        const winCol = lit ? pick([0xffaa44, 0x55ddff, 0xffcc77, 0xff6688]) : 0x1a2233;
+        fillBox(maxX, fy, wz, maxX, fy + 3, wz + 3, winCol, lit ? MAT_EMISSIVE : MAT_GLASS, 0.02, lit ? 1.18 : 1.0);
+        if (rand() < 0.7) buildACUnit(maxX + 1, fy + 1, wz + 3, 'X+');
+      }
+      if (frontWest) {
+        const lit = rand() < 0.75;
+        const winCol = lit ? pick([0xffbb55, 0x44eeff, 0xff7799, 0xffe499]) : 0x1a2233;
+        fillBox(minX, fy, wz, minX, fy + 3, wz + 3, winCol, lit ? MAT_EMISSIVE : MAT_GLASS, 0.02, lit ? 1.18 : 1.0);
+        if (rand() < 0.7) buildACUnit(minX - 1, fy + 1, wz + 3, 'X-');
+      }
+    }
+  }
+
+  for (let x = minX; x <= maxX; x++) {
+    setVoxel(x, height + 1, minZ, trimColor, MAT_MATTE, 0.02);
+    setVoxel(x, height + 1, maxZ, trimColor, MAT_MATTE, 0.02);
+  }
+  for (let z = minZ; z <= maxZ; z++) {
+    setVoxel(minX, height + 1, z, trimColor, MAT_MATTE, 0.02);
+    setVoxel(maxX, height + 1, z, trimColor, MAT_MATTE, 0.02);
+  }
+
+  const tx = minX + 4, tz = minZ + 4;
+  if (tx + 4 < maxX && tz + 4 < maxZ) {
+    fillBox(tx, height + 1, tz, tx + 3, height + 1, tz + 3, 0x3b4454, MAT_MATTE, 0.02);
+    fillBox(tx, height + 2, tz, tx + 3, height + 5, tz + 3, 0x6c7f99, MAT_WET, 0.02);
+  }
+  const pipeX = maxX - 2;
+  fillBox(pipeX, 6, maxZ + 1, pipeX, height + 3, maxZ + 1, 0x647287, MAT_WET, 0.02);
+  fillBox(pipeX - 1, height + 3, maxZ + 1, pipeX + 1, height + 4, maxZ + 1, 0x4c586b, MAT_WET, 0.02);
+}
+
+const flickeringWindows = [];
+function buildResidentialTower({
+  x0, z0, x1, z1, baseHeight, topHeight,
+  bodyColor, accentColor, coreColor, roofSignColor, roofGlyphs
+}) {
+  const minX = Math.min(x0, x1), maxX = Math.max(x0, x1);
+  const minZ = Math.min(z0, z1), maxZ = Math.max(z0, z1);
+
+  for (let y = baseHeight; y <= topHeight; y++) {
+    const isSlab = ((y - baseHeight) % 5 === 0) || y === topHeight;
+    for (let z = minZ; z <= maxZ; z++) {
+      for (let x = minX; x <= maxX; x++) {
+        const onEdge = (x === minX || x === maxX || z === minZ || z === maxZ);
+        if (!onEdge && y < topHeight) continue;
+
+        const isCorner =
+          (x <= minX + 1 || x >= maxX - 1) && (z <= minZ + 1 || z >= maxZ - 1);
+        let col = bodyColor;
+        if (isSlab) col = accentColor;
+        else if (isCorner) col = coreColor;
+
+        setVoxel(x, y, z, col, isSlab ? MAT_WET : MAT_MATTE, 0.02);
+      }
+    }
+  }
+
+  for (let fy = baseHeight + 2; fy <= topHeight - 4; fy += 5) {
+    for (const faceZ of [maxZ, minZ]) {
+      const dirZ = faceZ === maxZ ? 1 : -1;
+      for (let wx = minX + 2; wx <= maxX - 4; wx += 4) {
+        if (Math.abs(wx - (minX + maxX) * 0.5) < 2) {
+          fillBox(wx, fy, faceZ, wx + 1, fy + 2, faceZ, 0x4477aa, MAT_EMISSIVE, 0.01, 0.9);
+          continue;
+        }
+        const isLit = rand() < 0.62;
+        let winCol = 0x162033;
+        let boost = 1.0;
+        if (isLit) {
+          winCol = pick([
+            0xffae42, 0xff9233, 0xffd685, 0xff7b29,
+            0x5ecfff, 0x80e5ff,
+            0xff77a8, 0xffc266
+          ]);
+          boost = randRange(1.08, 1.35);
+        }
+        fillBox(wx, fy, faceZ, wx + 2, fy + 2, faceZ, winCol, isLit ? MAT_EMISSIVE : MAT_GLASS, 0.015, boost);
+
+        if (isLit && rand() < 0.14) {
+          flickeringWindows.push({
+            x: wx + 1, y: fy + 1, z: faceZ + dirZ * 0.08,
+            sx: 2.8, sy: 2.8, sz: 0.2,
+            baseColor: winCol,
+            phase: rand() * Math.PI * 2,
+            speed: randRange(1.5, 6.0)
+          });
+        }
+
+        if (rand() < 0.55) {
+          fillBox(wx, fy - 1, faceZ + dirZ, wx + 2, fy - 1, faceZ + dirZ, accentColor, MAT_WET, 0.02);
+        } else if (rand() < 0.6) {
+          setVoxel(wx, fy, faceZ + dirZ, 0x949fb0, MAT_WET, 0.02);
+        }
+      }
+    }
+
+    for (const faceX of [minX, maxX]) {
+      const dirX = faceX === maxX ? 1 : -1;
+      for (let wz = minZ + 2; wz <= maxZ - 4; wz += 4) {
+        const isLit = rand() < 0.58;
+        const winCol = isLit
+          ? pick([0xffaa44, 0xff8833, 0xffd480, 0x66d8ff, 0xff7799])
+          : 0x162033;
+        fillBox(faceX, fy, wz, faceX, fy + 2, wz + 2, winCol, isLit ? MAT_EMISSIVE : MAT_GLASS, 0.015, isLit ? 1.18 : 1.0);
+        if (rand() < 0.45) {
+          setVoxel(faceX + dirX, fy, wz, 0x949fb0, MAT_WET, 0.02);
+        }
+      }
+    }
+  }
+
+  const cx = Math.round((minX + maxX) * 0.5);
+  const cz = Math.round((minZ + maxZ) * 0.5);
+  fillBox(cx - 4, topHeight + 1, cz - 3, cx + 4, topHeight + 5, cz + 3, coreColor, MAT_MATTE, 0.02);
+  fillBox(cx - 3, topHeight + 6, cz - 2, cx + 3, topHeight + 6, cz + 2, accentColor, MAT_WET, 0.02);
+
+  fillBox(cx, topHeight + 7, cz, cx, topHeight + 14, cz, 0x68768a, MAT_WET, 0.01);
+  setVoxel(cx, topHeight + 15, cz, 0xff1e38, MAT_EMISSIVE, 0.0, 2.2);
+  setVoxel(minX + 1, topHeight + 2, maxZ - 1, 0xff1e38, MAT_EMISSIVE, 0.0, 2.0);
+  setVoxel(maxX - 1, topHeight + 2, maxZ - 1, 0xff1e38, MAT_EMISSIVE, 0.0, 2.0);
+
+  if (roofGlyphs && roofGlyphs.length > 0) {
+    const signY = topHeight + 2;
+    const signZ = maxZ - 1;
+    let curX = minX + 3;
+    for (const gName of roofGlyphs) {
+      const mat7 = GLYPHS_7X7[gName];
+      if (!mat7) continue;
+      fillBox(curX - 1, signY, signZ - 1, curX + 7, signY + 8, signZ - 1, 0x121722, MAT_MATTE, 0.02);
+      for (let row = 0; row < 7; row++) {
+        for (let col = 0; col < 7; col++) {
+          if (mat7[row][col] === '1') {
+            setVoxel(curX + col, signY + (6 - row) + 1, signZ, roofSignColor, MAT_EMISSIVE, 0.0, 1.45);
+          }
+        }
+      }
+      addVirtualEmitter(curX + 3, signY + 4, signZ + 2, roofSignColor, 18, 0.8);
+      curX += 9;
+    }
+  }
+}
+
+// Build Iconic Night Market Entrance Pai-Fang Archway ("深圳夜市") with 100% uncovered characters
+function buildNightMarketArchway() {
+  const z = 41;
+  const leftX = -11, rightX = 13;
+
+  // Crimson & stone pillars
+  fillBox(leftX - 1, 1, z - 1, leftX + 1, 3, z + 1, 0x4b566b, MAT_WET, 0.02);
+  fillBox(rightX - 1, 1, z - 1, rightX + 1, 3, z + 1, 0x4b566b, MAT_WET, 0.02);
+  fillBox(leftX, 4, z, leftX, 14, z, 0xd42c24, MAT_WET, 0.02);
+  fillBox(rightX, 4, z, rightX, 14, z, 0xd42c24, MAT_WET, 0.02);
+
+  // Lower trim beam at Y = 9 (strictly below the sign board, leaving Y=1..8 open passage)
+  fillBox(leftX - 2, 9, z - 1, rightX + 2, 9, z + 1, 0xd99b26, MAT_WET, 0.02);
+
+  // Dark slate sign board at Y = 10..14 (completely unobstructed!)
+  fillBox(leftX + 1, 10, z, rightX - 1, 14, z, 0x090c14, MAT_MATTE, 0.01);
+
+  // Slim ornate roof eaves at Y = 15 (strictly above the sign board)
+  fillBox(leftX - 2, 15, z - 1, rightX + 2, 15, z + 1, 0xd99b26, MAT_WET, 0.02);
+  setVoxel(leftX - 2, 16, z, 0xffcc22, MAT_EMISSIVE, 0.0, 1.35);
+  setVoxel(rightX + 2, 16, z, 0xffcc22, MAT_EMISSIVE, 0.0, 1.35);
+
+  // 4 Crisp Glowing Chinese Characters on Both Sides of Archway: 深 圳 夜 市
+  const archGlyphs = ['SHEN', 'ZHEN', 'YE', 'SHI'];
+  let gx = leftX + 2.5;
+  for (let i = 0; i < archGlyphs.length; i++) {
+    const mat7 = GLYPHS_7X7[archGlyphs[i]];
+    for (let r = 0; r < 7; r++) {
+      for (let c = 0; c < 7; c++) {
+        if (mat7[r][c] === '1') {
+          const px = gx + c * 0.60;
+          const py = 10.2 + (6 - r) * 0.62;
+          addExtraCube(px, py, z + 0.58, 0.50, 0.54, 0.24, 0xffcc22, MAT_EMISSIVE, 1.45);
+          addExtraCube(px, py, z - 0.58, 0.50, 0.54, 0.24, 0xffcc22, MAT_EMISSIVE, 1.45);
+        }
+      }
+    }
+    gx += 5.2;
+  }
+  addVirtualEmitter(1, 12, z + 2, 0xffaa22, 18, 0.95);
+  addVirtualEmitter(1, 12, z - 2, 0xffaa22, 18, 0.95);
+}
+
+function buildAllBuildings() {
+  // 1. North-West Urban Block (X: -52..-11, Z: -42..-5, height: 26)
+  buildUrbanShopBlock({
+    x0: -52, z0: -42, x1: -11, z1: -5, height: 26,
+    wallColor: 0x2d364b, trimColor: 0x424f69, pillarColor: 0x222938,
+    frontSouth: true, frontEast: true, frontWest: false
+  });
+
+  // 2. North-East Urban Block (X: 15..52, Z: -42..-5, height: 28)
+  buildUrbanShopBlock({
+    x0: 15, z0: -42, x1: 52, z1: -5, height: 28,
+    wallColor: 0x2f384d, trimColor: 0x45526e, pillarColor: 0x242b3b,
+    frontSouth: true, frontEast: false, frontWest: true
+  });
+
+  // 3. South-West Low Pavilion (1-story 24H Convenience Store + Open Rooftop Beer Garden at Y = 10)
+  buildUrbanShopBlock({
+    x0: -52, z0: 16, x1: -28, z1: 38, height: 9,
+    wallColor: 0x31394f, trimColor: 0x4a5670, pillarColor: 0x252c3d,
+    frontSouth: false, frontEast: true, frontWest: false
+  });
+  fillBox(-51, 8, 16, -28, 9, 16, 0xff3322, MAT_EMISSIVE, 0.01, 1.35);
+  fillBox(-28, 8, 16, -28, 9, 37, 0x00e676, MAT_EMISSIVE, 0.01, 1.35);
+  clearBox(-49, 2, 16, -30, 7, 19);
+  fillBox(-49, 2, 19, -30, 7, 19, 0x364054, MAT_MATTE, 0.02);
+  fillBox(-48, 6, 17, -31, 6, 18, 0xffe8aa, MAT_EMISSIVE, 0.01, 1.45);
+  addVirtualEmitter(-39, 5, 15, 0xffcc77, 16, 0.95);
+  for (let sx = -47; sx <= -32; sx += 4) {
+    for (let sy = 2; sy <= 5; sy++) {
+      setVoxel(sx, sy, 18, pick([0xff3344, 0x22bbff, 0xffcc22, 0x33dd77]), MAT_EMISSIVE, 0.02, 1.18);
+      setVoxel(sx + 1, sy, 18, pick([0xff6622, 0x44ddff, 0xffffff, 0xaa44ff]), MAT_EMISSIVE, 0.02, 1.18);
+    }
+  }
+  fillBox(-51, 9, 17, -29, 9, 37, 0x384259, MAT_WET, 0.02);
+  fillBox(-51, 10, 16, -28, 10, 16, 0xffaa33, MAT_EMISSIVE, 0.0, 1.25);
+  fillBox(-28, 10, 16, -28, 10, 37, 0xffaa33, MAT_EMISSIVE, 0.0, 1.25);
+
+  // 4. South-East Low Pavilion (1-story Seafood & Claypot Restaurant + Open Rooftop Lounge at Y = 10)
+  buildUrbanShopBlock({
+    x0: 30, z0: 16, x1: 52, z1: 38, height: 9,
+    wallColor: 0x2e364b, trimColor: 0x47536e, pillarColor: 0x23293a,
+    frontSouth: false, frontEast: false, frontWest: true
+  });
+  fillBox(30, 8, 16, 51, 9, 16, 0x00d8ff, MAT_EMISSIVE, 0.01, 1.35);
+  fillBox(30, 8, 16, 30, 9, 37, 0xff2277, MAT_EMISSIVE, 0.01, 1.35);
+  clearBox(32, 2, 16, 49, 7, 19);
+  fillBox(32, 2, 19, 49, 7, 19, 0x3a2c28, MAT_MATTE, 0.02);
+  fillBox(33, 6, 17, 48, 6, 18, 0xffaa44, MAT_EMISSIVE, 0.01, 1.45);
+  addVirtualEmitter(40, 5, 15, 0xff8833, 16, 0.95);
+  for (let tx = 32; tx <= 38; tx += 3) {
+    fillBox(tx, 2, 15, tx + 1, 3, 15, 0x1a3848, MAT_WET, 0.02);
+    fillBox(tx, 4, 15, tx + 1, 5, 15, 0x00e5ff, MAT_EMISSIVE, 0.02, 1.35);
+  }
+  fillBox(31, 9, 17, 51, 9, 37, 0x384259, MAT_WET, 0.02);
+  fillBox(30, 10, 16, 51, 10, 16, 0x00e5ff, MAT_EMISSIVE, 0.0, 1.25);
+  fillBox(30, 10, 16, 30, 10, 37, 0xff2277, MAT_EMISSIVE, 0.0, 1.25);
+
+  // 5. Three Towering Shenzhen Residential High-Rises Rising in the North Background
+  buildResidentialTower({
+    x0: -48, z0: -44, x1: -16, z1: -22,
+    baseHeight: 27, topHeight: 92,
+    bodyColor: 0x242d42, accentColor: 0x384561, coreColor: 0x1b2233,
+    roofSignColor: 0xff1e77, roofGlyphs: ['YE', 'SHI']
+  });
+
+  // North Alley End-Cap Shopfront Building under Tower B (closes the alley vista at Z = -40..-46, Y = 1..26)
+  buildUrbanShopBlock({
+    x0: -10, z0: -46, x1: 14, z1: -40, height: 26,
+    wallColor: 0x2b3347, trimColor: 0x424f69, pillarColor: 0x202736,
+    frontSouth: true, frontEast: false, frontWest: false
+  });
+  buildNeonSign({
+    x: -6, y: 11, z: -39, orientation: 'Z',
+    glyphs: ['BOWL', 'SHI_FOOD'], vertical: false,
+    mainColor: 0xff9911, borderColor: 0x00e5ff, bracketSide: -1
+  });
+  fillBox(-12, 26, -46, 16, 31, -34, 0x262f45, MAT_WET, 0.02);
+  buildResidentialTower({
+    x0: -10, z0: -46, x1: 14, z1: -32,
+    baseHeight: 31, topHeight: 108,
+    bodyColor: 0x21293d, accentColor: 0x344059, coreColor: 0x181f2e,
+    roofSignColor: 0x00e5ff, roofGlyphs: ['XIANG', 'GANG']
+  });
+
+  buildResidentialTower({
+    x0: 19, z0: -44, x1: 48, z1: -20,
+    baseHeight: 29, topHeight: 86,
+    bodyColor: 0x262f42, accentColor: 0x3a4661, coreColor: 0x1c2333,
+    roofSignColor: 0xffaa22, roofGlyphs: ['CHA', 'SHAO']
+  });
+
+  // Elevated Pedestrian Overpass spanning the North Alley at Y = 20, Z = -31
+  fillBox(-10, 19, -32, 14, 20, -30, 0x323c52, MAT_WET, 0.02);
+  fillBox(-10, 21, -32, 14, 21, -32, 0x4e5d78, MAT_WET, 0.02);
+  fillBox(-10, 21, -30, 14, 21, -30, 0x4e5d78, MAT_WET, 0.02);
+  fillBox(-9,  19, -31, 13, 19, -31, 0x00e5ff, MAT_EMISSIVE, 0.0, 1.35);
+  addVirtualEmitter(2, 18, -31, 0x00e5ff, 14, 0.75);
+
+  buildNightMarketArchway();
+}
+
+// ============================================================================
+// 7. CRISP 3D EXTRUDED NEON SIGNS, PAPER LANTERNS & OVERHEAD WIRES
+// ============================================================================
+const swayingLanterns = [];
+
+function buildNeonSign({
+  x, y, z,
+  orientation = 'Z',
+  glyphs = ['YE', 'SHI'],
+  vertical = true,
+  mainColor = 0xff1e77,
+  borderColor = 0x00f0ff,
+  bracketSide = -1
+}) {
+  const count = glyphs.length;
+  const gw = 9;
+  const gh = 9;
+  const totalW = vertical ? gw : count * 8 + 2;
+  const totalH = vertical ? count * 8 + 2 : gh;
+
+  for (const by of [y + 2, y + totalH - 2]) {
+    if (orientation === 'Z') {
+      const bxStart = bracketSide < 0 ? x - 2 : x + totalW;
+      const bxEnd = bracketSide < 0 ? x : x + totalW + 1;
+      fillBox(bxStart, by, z, bxEnd, by, z, 0x3b4559, MAT_WET, 0.01);
+    } else {
+      const bzStart = bracketSide < 0 ? z - 2 : z + totalW;
+      const bzEnd = bracketSide < 0 ? z : z + totalW + 1;
+      fillBox(x, by, bzStart, x, by, bzEnd, 0x3b4559, MAT_WET, 0.01);
+    }
+  }
+
+  for (let dy = 0; dy < totalH; dy++) {
+    for (let dw = 0; dw < totalW; dw++) {
+      const vx = orientation === 'Z' ? x + dw : x;
+      const vy = y + dy;
+      const vz = orientation === 'Z' ? z : z + dw;
+      setVoxel(vx, vy, vz, 0x080b12, MAT_MATTE, 0.01);
+    }
+  }
+
+  for (let dy = 0; dy < totalH; dy++) {
+    for (let dw = 0; dw < totalW; dw++) {
+      const isBorder = (dy === 0 || dy === totalH - 1 || dw === 0 || dw === totalW - 1);
+      if (!isBorder) continue;
+      if ((dy === 0 || dy === totalH - 1) && (dw === 0 || dw === totalW - 1)) continue;
+
+      if (orientation === 'Z') {
+        addExtraCube(x + dw, y + dy, z + 0.56, 0.75, 0.75, 0.22, borderColor, MAT_EMISSIVE, 1.3);
+        addExtraCube(x + dw, y + dy, z - 0.56, 0.75, 0.75, 0.22, borderColor, MAT_EMISSIVE, 1.3);
+      } else {
+        addExtraCube(x + 0.56, y + dy, z + dw, 0.22, 0.75, 0.75, borderColor, MAT_EMISSIVE, 1.3);
+        addExtraCube(x - 0.56, y + dy, z + dw, 0.22, 0.75, 0.75, borderColor, MAT_EMISSIVE, 1.3);
+      }
+    }
+  }
+
+  for (let i = 0; i < count; i++) {
+    const gMat = GLYPHS_7X7[glyphs[i]] || GLYPHS_7X7.YE;
+    const baseW = vertical ? 1 : 1 + i * 8;
+    const baseY = vertical ? (totalH - 8 - i * 8) : 1;
+
+    for (let r = 0; r < 7; r++) {
+      for (let c = 0; c < 7; c++) {
+        if (gMat[r][c] === '1') {
+          const dw = baseW + c;
+          const dy = baseY + (6 - r);
+          if (orientation === 'Z') {
+            addExtraCube(x + dw, y + dy, z + 0.58, 0.72, 0.72, 0.26, mainColor, MAT_EMISSIVE, 1.45);
+            addExtraCube(x + dw, y + dy, z - 0.58, 0.72, 0.72, 0.26, mainColor, MAT_EMISSIVE, 1.45);
+          } else {
+            addExtraCube(x + 0.58, y + dy, z + dw, 0.26, 0.72, 0.72, mainColor, MAT_EMISSIVE, 1.45);
+            addExtraCube(x - 0.58, y + dy, z + dw, 0.26, 0.72, 0.72, mainColor, MAT_EMISSIVE, 1.45);
+          }
+        }
+      }
+    }
+  }
+
+  const centerX = orientation === 'Z' ? x + totalW * 0.5 : x;
+  const centerY = y + totalH * 0.5;
+  const centerZ = orientation === 'Z' ? z : z + totalW * 0.5;
+  addVirtualEmitter(centerX, centerY, centerZ, mainColor, 16, 0.9);
+}
+
+function buildCatenaryWire(x0, y0, z0, x1, y1, z1, sag = 2.0, color = 0x10141f, cubeSize = 0.28, withLanterns = false, lanternSpacing = 4) {
+  const dx = x1 - x0, dy = y1 - y0, dz = z1 - z0;
+  const dist = Math.hypot(dx, dy, dz);
+  const steps = Math.max(8, Math.ceil(dist * 2.4));
+
+  for (let i = 0; i <= steps; i++) {
+    const t = i / steps;
+    const parabola = 4.0 * t * (1.0 - t);
+    const px = lerp(x0, x1, t);
+    const py = lerp(y0, y1, t) - sag * parabola;
+    const pz = lerp(z0, z1, t);
+    addExtraCube(px, py, pz, cubeSize, cubeSize, cubeSize, color, MAT_MATTE);
+  }
+
+  if (withLanterns) {
+    const numLanterns = Math.max(2, Math.floor(dist / lanternSpacing));
+    for (let k = 1; k < numLanterns; k++) {
+      const t = k / numLanterns;
+      const parabola = 4.0 * t * (1.0 - t);
+      const lx = lerp(x0, x1, t);
+      const ly = lerp(y0, y1, t) - sag * parabola;
+      const lz = lerp(z0, z1, t);
+      swayingLanterns.push({
+        x: lx, y: ly - 0.65, z: lz,
+        phase: lx * 0.3 + lz * 0.5,
+        color: (k % 3 === 0) ? 0xff771a : 0xff261b
+      });
+      if (k % 2 === 1) {
+        addVirtualEmitter(lx, ly - 1.0, lz, 0xff3b1f, 9, 0.45);
+      }
+    }
+  }
+}
+
+function buildAllNeonsWiresAndLanterns() {
+  // 1. Projecting Signs along the Left (X = -10..-2) & Right (X = 6..14) Walls of the Central Neon Alley
+  buildNeonSign({
+    x: -10, y: 11, z: -12, orientation: 'Z',
+    glyphs: ['YE', 'SHI'], vertical: true,
+    mainColor: 0xff1e77, borderColor: 0x00e5ff, bracketSide: -1
+  });
+  buildNeonSign({
+    x: 6, y: 12, z: -15, orientation: 'Z',
+    glyphs: ['SHAO', 'KAO'], vertical: true,
+    mainColor: 0xffaa11, borderColor: 0xff2244, bracketSide: 1
+  });
+  buildNeonSign({
+    x: -10, y: 15, z: -22, orientation: 'Z',
+    glyphs: ['CHA', 'BING'], vertical: true,
+    mainColor: 0x00ff99, borderColor: 0xffd600, bracketSide: -1
+  });
+  buildNeonSign({
+    x: 6, y: 16, z: -26, orientation: 'Z',
+    glyphs: ['MIAN', 'SHI_FOOD'], vertical: true,
+    mainColor: 0x00e5ff, borderColor: 0xff1e88, bracketSide: 1
+  });
+  buildNeonSign({
+    x: -10, y: 11, z: -35, orientation: 'Z',
+    glyphs: ['DANG'], vertical: true,
+    mainColor: 0xff2233, borderColor: 0xffcc22, bracketSide: -1
+  });
+
+  // 2. Main Night Market Street Signs (along North shopfronts Z = -4)
+  buildNeonSign({
+    x: -44, y: 11, z: -3, orientation: 'X',
+    glyphs: ['SHAO', 'KAO'], vertical: true,
+    mainColor: 0xff5511, borderColor: 0xffdd22, bracketSide: -1
+  });
+  buildNeonSign({
+    x: -29, y: 12, z: -3, orientation: 'X',
+    glyphs: ['BOWL', 'MIAN'], vertical: true,
+    mainColor: 0x00e5ff, borderColor: 0xff1e77, bracketSide: -1
+  });
+  buildNeonSign({
+    x: -27, y: 10, z: -4, orientation: 'Z',
+    glyphs: ['ZHOU', 'MIAN'], vertical: false,
+    mainColor: 0xffcc22, borderColor: 0xff3344, bracketSide: -1
+  });
+  buildNeonSign({
+    x: 18, y: 10, z: -4, orientation: 'Z',
+    glyphs: ['DIAN', 'CHA'], vertical: false,
+    mainColor: 0x00e5ff, borderColor: 0xff1188, bracketSide: 1
+  });
+  buildNeonSign({
+    x: 35, y: 12, z: -3, orientation: 'X',
+    glyphs: ['XIANG', 'GANG'], vertical: true,
+    mainColor: 0xff1e77, borderColor: 0x00ff99, bracketSide: -1
+  });
+  buildNeonSign({
+    x: 47, y: 11, z: -3, orientation: 'X',
+    glyphs: ['JIU', 'YE'], vertical: true,
+    mainColor: 0xb344ff, borderColor: 0x00e5ff, bracketSide: -1
+  });
+
+  // 3. Concrete Utility Poles with Transformers & Streetlights
+  const poles = [
+    { x: -12, z: -4, dirX: 1, dirZ: 1 },
+    { x: 15,  z: -4, dirX: -1, dirZ: 1 },
+    { x: -26, z: 14, dirX: 1, dirZ: -1 },
+    { x: 48,  z: 14, dirX: -1, dirZ: -1 },
+    { x: -46, z: -4, dirX: 1, dirZ: 1 },
+    { x: 46,  z: -4, dirX: -1, dirZ: 1 }
+  ];
+  for (const p of poles) {
+    fillBox(p.x, 1, p.z, p.x, 18, p.z, 0x3b4559, MAT_WET, 0.02);
+    fillBox(p.x - 1, 16, p.z, p.x + 1, 16, p.z, 0x526078, MAT_WET, 0.01);
+    fillBox(p.x, 14, p.z - 1, p.x, 14, p.z + 1, 0x526078, MAT_WET, 0.01);
+    fillBox(p.x, 9, p.z + p.dirZ, p.x, 11, p.z + p.dirZ, 0x5c6b82, MAT_WET, 0.02);
+    fillBox(p.x, 15, p.z, p.x + p.dirX * 2, 15, p.z + p.dirZ * 2, 0x4b576e, MAT_WET, 0.01);
+    setVoxel(p.x + p.dirX * 2, 14, p.z + p.dirZ * 2, 0xffd27d, MAT_EMISSIVE, 0.0, 1.6);
+    addVirtualEmitter(p.x + p.dirX * 2, 13, p.z + p.dirZ * 2, 0xffb855, 16, 0.7);
+  }
+
+  // 4. Tangled Overhead Electrical Wires
+  for (let z = -8; z >= -40; z -= 6) {
+    for (let b = 0; b < 3; b++) {
+      const yL = 15.0 + b * 2.0 + (hash3(b, 0, z) - 0.5) * 1.2;
+      const yR = 15.0 + b * 2.0 + (hash3(b, 1, z) - 0.5) * 1.2;
+      buildCatenaryWire(-10.5, yL, z, 14.5, yR, z + (b - 1) * 1.5, 1.3 + b * 0.25, 0x0e121c, 0.25, false);
+    }
+  }
+  for (let b = 0; b < 3; b++) {
+    const yOff = 15.0 + b * 0.7;
+    buildCatenaryWire(-46, yOff, -4, -12, yOff, -4, 1.8 + b * 0.3, 0x111520, 0.26, false);
+    buildCatenaryWire(-12, yOff, -4, 15, yOff, -4, 1.6 + b * 0.25, 0x111520, 0.26, false);
+    buildCatenaryWire(15, yOff, -4, 46, yOff, -4, 1.8 + b * 0.3, 0x111520, 0.26, false);
+  }
+
+  // 5. Glowing Red Paper Lantern Canopies
+  for (let z = -7; z >= -39; z -= 5) {
+    buildCatenaryWire(-10, 12.2, z, 14, 12.2, z + 1, 1.1, 0x1b202b, 0.20, true, 3.4);
+  }
+  for (let x = -42; x <= 20; x += 14) {
+    buildCatenaryWire(x, 13.4, -4, x + 2, 13.0, 13, 1.2, 0x1b202b, 0.20, true, 3.8);
+  }
+  for (let z = 22; z <= 36; z += 7) {
+    buildCatenaryWire(-26, 11.8, z, 28, 11.8, z, 1.8, 0x1b202b, 0.20, true, 4.2);
+  }
+}
+
+// ============================================================================
+// 8. NIGHT MARKET STALLS, WOKS, STEAMERS, SKEWERS & PLASTIC TABLES
+// ============================================================================
+const steamSources = [];
+const wokFlames = [];
+const vendorPositions = [];
+
+function buildFoodStall({
+  x, z, facingZ = 1,
+  awningColor1 = 0xd93829, awningColor2 = 0xf2e8d5,
+  signColor = 0xffaa22,
+  type = 'wok'
+}) {
+  const zFront = facingZ > 0 ? z + 3 : z;
+  const zCounter = facingZ > 0 ? z + 2 : z + 1;
+  const zVendor = facingZ > 0 ? z + 1 : z + 2;
+
+  for (const px of [x, x + 7]) {
+    for (const pz of [z, z + 3]) {
+      fillBox(px, 1, pz, px, 7, pz, 0x566175, MAT_WET, 0.02);
+    }
+  }
+
+  for (let ax = x - 1; ax <= x + 8; ax++) {
+    for (let az = z - 1; az <= z + 4; az++) {
+      const roofY = (az === z - 1 || az === z + 4 || ax === x - 1 || ax === x + 8) ? 7 : 8;
+      const stripeCol = (Math.floor((ax - x) / 2) % 2 === 0) ? awningColor1 : awningColor2;
+      setVoxel(ax, roofY, az, stripeCol, MAT_MATTE, 0.03);
+    }
+  }
+
+  fillBox(x + 1, 6, zFront, x + 6, 6, zFront, signColor, MAT_EMISSIVE, 0.02, 1.35);
+  setVoxel(x + 3, 6, zCounter, 0xffe099, MAT_EMISSIVE, 0.0, 1.7);
+  setVoxel(x + 5, 6, zCounter, 0xffe099, MAT_EMISSIVE, 0.0, 1.6);
+  addVirtualEmitter(x + 4, 5, zCounter, 0xffaa44, 13, 0.95);
+
+  fillBox(x + 1, 1, zCounter, x + 6, 2, zCounter, 0x824027, MAT_MATTE, 0.03);
+  fillBox(x + 1, 3, zCounter, x + 6, 3, zCounter, 0xb0bccb, MAT_WET, 0.02);
+
+  setVoxel(x, 1, zVendor, 0x2266aa, MAT_WET, 0.02);
+  setVoxel(x, 2, zVendor, 0x2266aa, MAT_WET, 0.02);
+
+  if (type === 'wok') {
+    setVoxel(x + 2, 4, zCounter, 0x1a1e26, MAT_WET, 0.01);
+    setVoxel(x + 3, 4, zCounter, 0xff6611, MAT_EMISSIVE, 0.0, 1.8);
+    wokFlames.push({ x: x + 2.5, y: 4.3, z: zCounter });
+    steamSources.push({ x: x + 2.5, y: 4.9, z: zCounter, rate: 1.2, color: 0xffeedd });
+    setVoxel(x + 5, 4, zCounter, 0xe8eef5, MAT_WET, 0.02);
+    setVoxel(x + 6, 4, zCounter, 0xd93829, MAT_WET, 0.02);
+  } else if (type === 'steamer') {
+    for (let sy = 4; sy <= 6; sy++) {
+      setVoxel(x + 2, sy, zCounter, 0xd4a45e, MAT_MATTE, 0.03);
+      if (sy <= 5) setVoxel(x + 3, sy, zCounter, 0xd4a45e, MAT_MATTE, 0.03);
+    }
+    setVoxel(x + 5, 4, zCounter, 0xf2f5fa, MAT_MATTE, 0.01);
+    steamSources.push({ x: x + 2.5, y: 6.8, z: zCounter, rate: 1.5, color: 0xffffff });
+  } else if (type === 'bbq') {
+    for (let bx = x + 2; bx <= x + 5; bx++) {
+      setVoxel(bx, 4, zCounter, 0xff3b14, MAT_EMISSIVE, 0.02, 1.6);
+      addExtraCube(bx, 4.6, zCounter, 0.15, 0.15, 1.1, 0xd4a359, MAT_MATTE);
+      addExtraCube(bx + 0.3, 4.65, zCounter, 0.25, 0.2, 0.6, 0x8c3b24, MAT_MATTE);
+    }
+    wokFlames.push({ x: x + 3.5, y: 4.4, z: zCounter });
+    steamSources.push({ x: x + 3.5, y: 4.9, z: zCounter, rate: 1.4, color: 0xdce4f2 });
+  } else if (type === 'noodle') {
+    fillBox(x + 2, 4, zCounter, x + 3, 4, zCounter, 0x8c9aa8, MAT_WET, 0.02);
+    setVoxel(x + 2, 5, zCounter, 0xffcc66, MAT_EMISSIVE, 0.02, 1.3);
+    steamSources.push({ x: x + 2.5, y: 5.5, z: zCounter, rate: 1.4, color: 0xffffff });
+    addExtraCube(x + 5, 4.8, zCounter, 0.8, 1.2, 0.2, 0xf2c94c, MAT_MATTE);
+  } else if (type === 'boba') {
+    setVoxel(x + 2, 4, zCounter, 0xf2d624, MAT_MATTE, 0.03);
+    setVoxel(x + 3, 4, zCounter, 0x38b856, MAT_MATTE, 0.03);
+    setVoxel(x + 4, 4, zCounter, 0xff9922, MAT_MATTE, 0.03);
+    setVoxel(x + 5, 4, zCounter, 0x66f0ff, MAT_EMISSIVE, 0.01, 1.4);
+  } else {
+    fillBox(x + 2, 4, zCounter, x + 4, 4, zCounter, 0x222630, MAT_WET, 0.02);
+    addExtraCube(x + 3, 4.55, zCounter, 1.4, 0.15, 0.8, 0xf2b844, MAT_MATTE);
+    steamSources.push({ x: x + 3, y: 4.8, z: zCounter, rate: 1.2, color: 0xfff2dd });
+  }
+
+  vendorPositions.push({
+    x: x + 3.5,
+    y: 1.5,
+    z: zVendor,
+    facingZ,
+    custX: x + 3.5,
+    custZ: zFront + facingZ * 1.3
+  });
+}
+
+const seatedDinerSpots = [];
+function buildDiningTable(x, z, baseY = 1, tableColor = 0xc23b2e, umbrellaColor = null) {
+  fillBox(x, baseY + 1, z, x + 1, baseY + 1, z + 1, tableColor, MAT_WET, 0.02);
+  addExtraCube(x - 0.35, baseY + 0.2, z - 0.35, 0.15, 1.0, 0.15, 0x778294, MAT_WET);
+  addExtraCube(x + 1.35, baseY + 0.2, z - 0.35, 0.15, 1.0, 0.15, 0x778294, MAT_WET);
+  addExtraCube(x - 0.35, baseY + 0.2, z + 1.35, 0.15, 1.0, 0.15, 0x778294, MAT_WET);
+  addExtraCube(x + 1.35, baseY + 0.2, z + 1.35, 0.15, 1.0, 0.15, 0x778294, MAT_WET);
+
+  addExtraCube(x + 0.1, baseY + 1.65, z + 0.2, 0.42, 0.3, 0.42, 0xf0f4f8, MAT_WET);
+  addExtraCube(x + 0.85, baseY + 1.65, z + 0.8, 0.42, 0.3, 0.42, 0xff6633, MAT_WET);
+  addExtraCube(x + 0.8, baseY + 1.75, z + 0.15, 0.22, 0.55, 0.22, 0x1e8c45, MAT_GLASS);
+  addExtraCube(x + 0.2, baseY + 1.75, z + 0.9, 0.22, 0.55, 0.22, 0x1e8c45, MAT_GLASS);
+
+  if (umbrellaColor) {
+    fillBox(x, baseY + 2, z, x, baseY + 5, z, 0x626d80, MAT_WET, 0.01);
+    for (let ux = x - 2; ux <= x + 3; ux++) {
+      for (let uz = z - 2; uz <= z + 3; uz++) {
+        if (Math.abs(ux - (x + 0.5)) + Math.abs(uz - (z + 0.5)) <= 3.5) {
+          setVoxel(ux, baseY + 5, uz, ((ux + uz) % 2 === 0) ? umbrellaColor : 0xf0ebe1, MAT_MATTE, 0.02);
+        }
+      }
+    }
+    setVoxel(x, baseY + 4, z + 1, 0xffd480, MAT_EMISSIVE, 0.0, 1.6);
+  }
+
+  const stoolOffsets = [
+    { dx: -1, dz: 0, rotY: Math.PI * 0.5 },
+    { dx: 2,  dz: 1, rotY: -Math.PI * 0.5 },
+    { dx: 0,  dz: -1, rotY: 0 },
+    { dx: 1,  dz: 2, rotY: Math.PI }
+  ];
+  for (const s of stoolOffsets) {
+    const sx = x + s.dx;
+    const sz = z + s.dz;
+    const stoolCol = pick([0xd92b2b, 0x2266cc, 0xd92b2b]);
+    setVoxel(sx, baseY, sz, stoolCol, MAT_WET, 0.02);
+    if (rand() < 0.75) {
+      seatedDinerSpots.push({ x: sx, y: baseY + 0.5, z: sz, rotY: s.rotY });
+    }
+  }
+}
+
+function buildAllStallsAndProps() {
+  // North Sidewalk Street Food Stalls (set back at Z = -5..-2 so road Z = 0..11 is wide open!)
+  buildFoodStall({
+    x: -46, z: -5, facingZ: 1,
+    awningColor1: 0xd93829, awningColor2: 0xf2e6d0, signColor: 0xffaa22, type: 'bbq'
+  });
+  buildFoodStall({
+    x: -35, z: -5, facingZ: 1,
+    awningColor1: 0x2266b8, awningColor2: 0xebeef2, signColor: 0x00e5ff, type: 'wok'
+  });
+  buildFoodStall({
+    x: -23, z: -5, facingZ: 1,
+    awningColor1: 0xc83228, awningColor2: 0xf5deb3, signColor: 0xff4422, type: 'steamer'
+  });
+  buildFoodStall({
+    x: 17, z: -5, facingZ: 1,
+    awningColor1: 0x288c52, awningColor2: 0xf4f7f2, signColor: 0x55ff99, type: 'boba'
+  });
+  buildFoodStall({
+    x: 29, z: -5, facingZ: 1,
+    awningColor1: 0xd94426, awningColor2: 0xf5ebd6, signColor: 0xffbb33, type: 'noodle'
+  });
+  buildFoodStall({
+    x: 41, z: -5, facingZ: 1,
+    awningColor1: 0x992844, awningColor2: 0xf0e4d4, signColor: 0xff2277, type: 'oyster'
+  });
+
+  // Stalls flanking the South Hawker Plaza (Z = 11..14)
+  buildFoodStall({
+    x: -40, z: 11, facingZ: -1,
+    awningColor1: 0xd43828, awningColor2: 0xf0e8d8, signColor: 0xff9922, type: 'wok'
+  });
+  buildFoodStall({
+    x: 34, z: 11, facingZ: -1,
+    awningColor1: 0x2468a8, awningColor2: 0xf0f4f8, signColor: 0x00e5ff, type: 'bbq'
+  });
+
+  // Stalls inside the Open South Market Plaza
+  buildFoodStall({
+    x: -23, z: 22, facingZ: 1,
+    awningColor1: 0xc9322b, awningColor2: 0xfae6c8, signColor: 0xffcc22, type: 'steamer'
+  });
+  buildFoodStall({
+    x: -23, z: 31, facingZ: 1,
+    awningColor1: 0x2468a8, awningColor2: 0xf0f4f8, signColor: 0x00e5ff, type: 'noodle'
+  });
+  buildFoodStall({
+    x: 17, z: 22, facingZ: -1,
+    awningColor1: 0xb82e52, awningColor2: 0xf5e8dc, signColor: 0xff3388, type: 'wok'
+  });
+  buildFoodStall({
+    x: 17, z: 31, facingZ: -1,
+    awningColor1: 0x288c52, awningColor2: 0xf4f7f2, signColor: 0xffaa22, type: 'bbq'
+  });
+
+  steamSources.push({ x: -6.5, y: 2.0, z: -18, rate: 0.9, color: 0xdce6f5 });
+  steamSources.push({ x: 10.5, y: 2.0, z: -30, rate: 0.9, color: 0xdce6f5 });
+
+  // Outdoor Night Market Dining Tables ("大排档") in the South Plaza
+  buildDiningTable(-9, 17, 1, 0xc23b2e, 0xd93829);
+  buildDiningTable(1,  16, 1, 0x2c68a8, null);
+  buildDiningTable(9,  18, 1, 0xc23b2e, 0x2266b8);
+  buildDiningTable(-7, 25, 1, 0x2b7a4b, null);
+  buildDiningTable(3,  26, 1, 0xc23b2e, 0xd93829);
+  buildDiningTable(10, 27, 1, 0x2c68a8, null);
+  buildDiningTable(-8, 33, 1, 0xc23b2e, 0xc87a1e);
+  buildDiningTable(3,  34, 1, 0x2c68a8, null);
+
+  // Rooftop Beer Garden Tables on top of the SW & SE 1-story Pavilions (at Y = 10)
+  buildDiningTable(-44, 21, 10, 0xc23b2e, null);
+  buildDiningTable(-35, 22, 10, 0x2c68a8, null);
+  buildDiningTable(-42, 30, 10, 0xc23b2e, null);
+  buildDiningTable(35,  21, 10, 0xc23b2e, null);
+  buildDiningTable(44,  22, 10, 0x2c68a8, null);
+  buildDiningTable(38,  30, 10, 0xc23b2e, null);
+
+  // Subtropical Shenzhen Banyan Trees
+  const treeSpots = [
+    { x: -53, z: -4 }, { x: 52, z: -4 },
+    { x: -24, z: 42 }, { x: 26, z: 42 }
+  ];
+  for (const ts of treeSpots) {
+    fillBox(ts.x - 1, 1, ts.z - 1, ts.x + 1, 2, ts.z + 1, 0x454f63, MAT_MATTE, 0.02);
+    fillBox(ts.x, 3, ts.z, ts.x, 8, ts.z, 0x5c4028, MAT_MATTE, 0.03);
+    for (let cy = 8; cy <= 12; cy++) {
+      const rad = cy === 12 ? 2 : 3;
+      for (let cz = ts.z - rad; cz <= ts.z + rad; cz++) {
+        for (let cx = ts.x - rad; cx <= ts.x + rad; cx++) {
+          if (Math.hypot(cx - ts.x, cz - ts.z) <= rad + 0.4) {
+            setVoxel(cx, cy, cz, pick([0x246b41, 0x2e804e, 0x1d5433]), MAT_MATTE, 0.04);
+          }
+        }
+      }
+    }
+  }
+
+  const crateSpots = [
+    { x: -9, z: -10 }, { x: 13, z: -15 }, { x: -9, z: -27 },
+    { x: 13, z: -36 }, { x: -25, z: 15 }, { x: 27, z: 16 }
+  ];
+  for (const cs of crateSpots) {
+    setVoxel(cs.x, 1, cs.z, 0x2266b8, MAT_WET, 0.02);
+    setVoxel(cs.x, 2, cs.z, 0xd93829, MAT_WET, 0.02);
+    setVoxel(cs.x + 1, 1, cs.z, 0x288c48, MAT_WET, 0.02);
+  }
+}
+
+// ============================================================================
+// 9. BUILD STATIC INSTANCED VOXEL MESHES (WITH AO + BOUNCE LIGHTING + BEVEL)
+// ============================================================================
+function computeVoxelShading(vx, vy, vz, baseHex, isEmissive) {
+  const c = _tmpColor.setHex(baseHex);
+  if (isEmissive) return c.clone();
+
+  let occ = 0;
+  if (getVoxel(vx + 1, vy + 1, vz)) occ += 1;
+  if (getVoxel(vx - 1, vy + 1, vz)) occ += 1;
+  if (getVoxel(vx, vy + 1, vz + 1)) occ += 1;
+  if (getVoxel(vx, vy + 1, vz - 1)) occ += 1;
+  if (getVoxel(vx + 1, vy, vz + 1)) occ += 0.6;
+  if (getVoxel(vx - 1, vy, vz + 1)) occ += 0.6;
+  if (getVoxel(vx + 1, vy, vz - 1)) occ += 0.6;
+  if (getVoxel(vx - 1, vy, vz - 1)) occ += 0.6;
+
+  const aoFactor = clamp(1.0 - occ * 0.06, 0.64, 1.0);
+  c.multiplyScalar(aoFactor);
+
+  let addR = 0, addG = 0, addB = 0;
+  for (let i = 0; i < virtualEmitters.length; i++) {
+    const em = virtualEmitters[i];
+    const dx = vx - em.x;
+    const dy = vy - em.y;
+    const dz = vz - em.z;
+    const distSq = dx * dx + dy * dy + dz * dz;
+    if (distSq < em.radiusSq) {
+      const dist = Math.sqrt(distSq);
+      const falloff = Math.pow(1.0 - dist / em.radius, 2.0) * em.intensity;
+      addR += em.r * falloff;
+      addG += em.g * falloff;
+      addB += em.b * falloff;
+    }
+  }
+
+  c.r = clamp(c.r + addR * 0.45, 0, 1.38);
+  c.g = clamp(c.g + addG * 0.45, 0, 1.38);
+  c.b = clamp(c.b + addB * 0.45, 0, 1.38);
+  return c.clone();
+}
+
+function applyVoxelBevelShader(material, isWet = false) {
+  material.onBeforeCompile = (shader) => {
+    shader.vertexShader = `
+      varying vec3 vVoxelLocalPos;
+      ${shader.vertexShader}
+    `.replace(
+      '#include <begin_vertex>',
+      `
+      #include <begin_vertex>
+      vVoxelLocalPos = position;
+      `
+    );
+
+    shader.fragmentShader = `
+      varying vec3 vVoxelLocalPos;
+      ${shader.fragmentShader}
+    `.replace(
+      '#include <color_fragment>',
+      `
+      #include <color_fragment>
+      vec3 aPos = abs(vVoxelLocalPos);
+      float maxAxis = max(max(aPos.x, aPos.y), aPos.z);
+      float midAxis = aPos.x + aPos.y + aPos.z - maxAxis - min(min(aPos.x, aPos.y), aPos.z);
+      float edgeFactor = smoothstep(0.42, 0.50, midAxis);
+      diffuseColor.rgb *= mix(1.0, ${isWet ? '1.14' : '0.86'}, edgeFactor);
+      `
+    );
+  };
+}
+
+const unitBoxGeo = new THREE.BoxGeometry(1, 1, 1);
+
+const matMatte = new THREE.MeshStandardMaterial({
+  roughness: 0.72,
+  metalness: 0.14
+});
+applyVoxelBevelShader(matMatte, false);
+
+const matWet = new THREE.MeshStandardMaterial({
+  roughness: 0.16,
+  metalness: 0.50
+});
+applyVoxelBevelShader(matWet, true);
+
+const matEmissive = new THREE.MeshBasicMaterial({
+  color: 0xffffff,
+  toneMapped: false
+});
+
+const matGlass = new THREE.MeshStandardMaterial({
+  roughness: 0.15,
+  metalness: 0.1,
+  transparent: true,
+  opacity: 0.65
+});
+
+function buildInstancedWorldMeshes() {
+  const buckets = [[], [], [], []];
+
+  for (const v of voxelMap.values()) {
+    const { x, y, z, mat } = v;
+    if (mat !== MAT_EMISSIVE && mat !== MAT_GLASS) {
+      const n1 = getVoxel(x + 1, y, z);
+      const n2 = getVoxel(x - 1, y, z);
+      const n3 = getVoxel(x, y + 1, z);
+      const n4 = getVoxel(x, y - 1, z);
+      const n5 = getVoxel(x, y, z + 1);
+      const n6 = getVoxel(x, y, z - 1);
+      if (
+        n1 && n1.mat <= 1 &&
+        n2 && n2.mat <= 1 &&
+        n3 && n3.mat <= 1 &&
+        n4 && n4.mat <= 1 &&
+        n5 && n5.mat <= 1 &&
+        n6 && n6.mat <= 1
+      ) {
+        continue;
+      }
+    }
+    buckets[mat].push({
+      x, y, z,
+      sx: 1, sy: 1, sz: 1,
+      rx: 0, ry: 0, rz: 0,
+      color: v.color,
+      emissiveBoost: v.emissiveBoost || 1.0
+    });
+  }
+
+  for (const e of extraCubes) {
+    buckets[e.mat].push({
+      x: e.x, y: e.y, z: e.z,
+      sx: e.sx, sy: e.sy, sz: e.sz,
+      rx: e.rx || 0, ry: e.ry || 0, rz: e.rz || 0,
+      color: e.color,
+      emissiveBoost: e.emissiveBoost || 1.0
+    });
+  }
+
+  const mats = [matMatte, matWet, matEmissive, matGlass];
+  const dummy = new THREE.Object3D();
+
+  for (let m = 0; m < 4; m++) {
+    const list = buckets[m];
+    if (list.length === 0) continue;
+    const inst = new THREE.InstancedMesh(unitBoxGeo, mats[m], list.length);
+    inst.castShadow = (m === MAT_MATTE || m === MAT_WET);
+    inst.receiveShadow = (m !== MAT_EMISSIVE);
+
+    for (let i = 0; i < list.length; i++) {
+      const item = list[i];
+      dummy.position.set(item.x, item.y, item.z);
+      dummy.rotation.set(item.rx, item.ry, item.rz);
+      dummy.scale.set(item.sx, item.sy, item.sz);
+      dummy.updateMatrix();
+      inst.setMatrixAt(i, dummy.matrix);
+
+      if (m === MAT_EMISSIVE) {
+        const c = _tmpColor.setHex(item.color);
+        const boost = item.emissiveBoost || 1.3;
+        c.r *= boost;
+        c.g *= boost;
+        c.b *= boost;
+        inst.setColorAt(i, c);
+      } else {
+        const shaded = computeVoxelShading(
+          Math.round(item.x),
+          Math.round(item.y),
+          Math.round(item.z),
+          item.color,
+          false
+        );
+        inst.setColorAt(i, shaded);
+      }
+    }
+    inst.instanceMatrix.needsUpdate = true;
+    if (inst.instanceColor) inst.instanceColor.needsUpdate = true;
+    scene.add(inst);
+  }
+}
+
+// ============================================================================
+// 10. WET GROUND PLANAR REFLECTION LAYER
+// ============================================================================
+let groundReflector = null;
+function buildWetGroundReflections() {
+  const reflGeo = new THREE.PlaneGeometry(114, 98);
+  groundReflector = new Reflector(reflGeo, {
+    clipBias: 0.003,
+    textureWidth: Math.floor(window.innerWidth * 0.65),
+    textureHeight: Math.floor(window.innerHeight * 0.65),
+    color: 0x5c7299
+  });
+  groundReflector.rotation.x = -Math.PI / 2;
+  groundReflector.position.set(0, 0.506, 0);
+
+  groundReflector.material.transparent = true;
+  groundReflector.material.blending = THREE.AdditiveBlending;
+  groundReflector.material.depthWrite = false;
+
+  const origFrag = groundReflector.material.fragmentShader;
+  groundReflector.material.vertexShader = `
+    varying vec3 vReflWorldPos;
+    ${groundReflector.material.vertexShader}
+  `.replace(
+    'gl_Position = projectionMatrix * modelViewMatrix * vec4( position, 1.0 );',
+    `
+    vec4 wp = modelMatrix * vec4( position, 1.0 );
+    vReflWorldPos = wp.xyz;
+    gl_Position = projectionMatrix * modelViewMatrix * vec4( position, 1.0 );
+    `
+  );
+
+  groundReflector.material.fragmentShader = `
+    varying vec3 vReflWorldPos;
+    ${origFrag}
+  `.replace(
+    'gl_FragColor = vec4( blendOverlay( base.rgb, color ), 1.0 );',
+    `
+    vec2 voxXZ = floor(vReflWorldPos.xz + 0.5);
+    float tileHash = fract(sin(dot(voxXZ, vec2(12.9898, 78.233))) * 43758.5453);
+    vec2 tileFrac = abs(fract(vReflWorldPos.xz + 0.5) - 0.5);
+    float gridSeam = smoothstep(0.43, 0.49, max(tileFrac.x, tileFrac.y));
+    float puddleMask = mix(0.32, 0.78, smoothstep(0.20, 0.80, tileHash)) * (1.0 - gridSeam * 0.65);
+    vec3 reflCol = base.rgb * color * 1.65;
+    gl_FragColor = vec4(reflCol * puddleMask, puddleMask);
+    `
+  );
+
+  scene.add(groundReflector);
+}
+
+// ============================================================================
+// 11. DYNAMIC LIVING ENTITIES: PEOPLE, SCOOTERS, LANTERNS, STEAM & RAIN
+// ============================================================================
+function makeVoxelPart(sx, sy, sz, colorHex, matType = MAT_MATTE, boost = 1.0) {
+  let mat;
+  if (matType === MAT_EMISSIVE) {
+    const c = new THREE.Color(colorHex).multiplyScalar(boost);
+    mat = new THREE.MeshBasicMaterial({ color: c, toneMapped: false });
+  } else if (matType === MAT_WET) {
+    mat = new THREE.MeshStandardMaterial({ color: colorHex, roughness: 0.25, metalness: 0.35 });
+  } else if (matType === MAT_GLASS) {
+    mat = new THREE.MeshStandardMaterial({
+      color: colorHex,
+      roughness: 0.2,
+      transparent: true,
+      opacity: 0.62
+    });
+  } else {
+    mat = new THREE.MeshStandardMaterial({ color: colorHex, roughness: 0.75, metalness: 0.1 });
+  }
+  const mesh = new THREE.Mesh(unitBoxGeo, mat);
+  mesh.scale.set(sx, sy, sz);
+  mesh.castShadow = (matType !== MAT_EMISSIVE && matType !== MAT_GLASS);
+  return mesh;
+}
+
+function createVoxelPerson({
+  shirtColor, pantsColor, hairColor = 0x161922,
+  hasUmbrella = false, umbrellaColor = 0x00d8ff,
+  hasApron = false, hasTray = false, seated = false
+}) {
+  const root = new THREE.Group();
+
+  const leftLegPivot = new THREE.Group();
+  leftLegPivot.position.set(-0.18, seated ? 0.45 : 0.75, 0);
+  const leftLeg = makeVoxelPart(0.28, seated ? 0.45 : 0.75, 0.28, pantsColor);
+  leftLeg.position.y = seated ? -0.22 : -0.37;
+  leftLegPivot.add(leftLeg);
+  root.add(leftLegPivot);
+
+  const rightLegPivot = new THREE.Group();
+  rightLegPivot.position.set(0.18, seated ? 0.45 : 0.75, 0);
+  const rightLeg = makeVoxelPart(0.28, seated ? 0.45 : 0.75, 0.28, pantsColor);
+  rightLeg.position.y = seated ? -0.22 : -0.37;
+  rightLegPivot.add(rightLeg);
+  root.add(rightLegPivot);
+
+  const bodyY = seated ? 0.45 : 0.75;
+  const torso = makeVoxelPart(0.68, 0.85, 0.42, shirtColor);
+  torso.position.set(0, bodyY + 0.42, 0);
+  root.add(torso);
+
+  if (hasApron) {
+    const apron = makeVoxelPart(0.62, 0.75, 0.46, 0xf0ebe1);
+    apron.position.set(0, bodyY + 0.36, 0.02);
+    root.add(apron);
+  }
+
+  const headGroup = new THREE.Group();
+  headGroup.position.set(0, bodyY + 1.12, 0);
+  const head = makeVoxelPart(0.56, 0.56, 0.56, 0xf2c29b);
+  headGroup.add(head);
+  const hair = makeVoxelPart(0.60, 0.24, 0.60, hairColor);
+  hair.position.set(0, 0.24, -0.02);
+  headGroup.add(hair);
+  root.add(headGroup);
+
+  const leftArmPivot = new THREE.Group();
+  leftArmPivot.position.set(-0.46, bodyY + 0.78, 0);
+  const leftArm = makeVoxelPart(0.24, 0.72, 0.24, shirtColor);
+  leftArm.position.y = -0.32;
+  leftArmPivot.add(leftArm);
+  root.add(leftArmPivot);
+
+  const rightArmPivot = new THREE.Group();
+  rightArmPivot.position.set(0.46, bodyY + 0.78, 0);
+  const rightArm = makeVoxelPart(0.24, 0.72, 0.24, shirtColor);
+  rightArm.position.y = -0.32;
+  rightArmPivot.add(rightArm);
+
+  if (hasUmbrella) {
+    rightArmPivot.rotation.x = -0.9;
+    const pole = makeVoxelPart(0.08, 1.8, 0.08, 0x99a3b5, MAT_WET);
+    pole.position.set(0, 0.4, 0.35);
+    rightArmPivot.add(pole);
+    const canopy = makeVoxelPart(1.85, 0.22, 1.85, umbrellaColor, MAT_GLASS);
+    canopy.position.set(0, 1.25, 0.35);
+    rightArmPivot.add(canopy);
+    const canopyTop = makeVoxelPart(1.1, 0.18, 1.1, umbrellaColor, MAT_GLASS);
+    canopyTop.position.set(0, 1.42, 0.35);
+    rightArmPivot.add(canopyTop);
+  } else if (hasTray) {
+    rightArmPivot.rotation.x = -1.1;
+    const skewer = makeVoxelPart(0.18, 0.18, 0.65, 0xffaa33, MAT_EMISSIVE, 1.2);
+    skewer.position.set(0, -0.55, 0.3);
+    rightArmPivot.add(skewer);
+  }
+
+  root.add(rightArmPivot);
+
+  return {
+    root,
+    leftLegPivot,
+    rightLegPivot,
+    leftArmPivot,
+    rightArmPivot,
+    headGroup,
+    hasUmbrella,
+    hasTray
+  };
+}
+
+function createVoxelScooter({ bodyColor = 0xffcc11, boxColor = 0xffbb00, helmetColor = 0xffcc11 }) {
+  const root = new THREE.Group();
+
+  const wheelF = makeVoxelPart(0.45, 0.7, 0.7, 0x151821, MAT_WET);
+  wheelF.position.set(0, 0.35, 1.0);
+  root.add(wheelF);
+
+  const wheelR = makeVoxelPart(0.45, 0.7, 0.7, 0x151821, MAT_WET);
+  wheelR.position.set(0, 0.35, -1.0);
+  root.add(wheelR);
+
+  const deck = makeVoxelPart(0.75, 0.3, 2.2, bodyColor, MAT_WET);
+  deck.position.set(0, 0.55, 0);
+  root.add(deck);
+
+  const frontColumn = makeVoxelPart(0.65, 1.35, 0.45, bodyColor, MAT_WET);
+  frontColumn.position.set(0, 1.25, 0.85);
+  frontColumn.rotation.x = -0.18;
+  root.add(frontColumn);
+
+  const handlebar = makeVoxelPart(1.35, 0.16, 0.16, 0x2c3442, MAT_WET);
+  handlebar.position.set(0, 1.9, 0.72);
+  root.add(handlebar);
+
+  const headlight = makeVoxelPart(0.42, 0.28, 0.18, 0xfff4cc, MAT_EMISSIVE, 1.8);
+  headlight.position.set(0, 1.65, 1.1);
+  root.add(headlight);
+
+  const taillight = makeVoxelPart(0.4, 0.22, 0.15, 0xff1e33, MAT_EMISSIVE, 1.8);
+  taillight.position.set(0, 0.95, -1.25);
+  root.add(taillight);
+
+  const seat = makeVoxelPart(0.68, 0.35, 0.95, 0x1f2430, MAT_MATTE);
+  seat.position.set(0, 1.05, -0.25);
+  root.add(seat);
+
+  const deliveryBox = makeVoxelPart(0.95, 0.95, 0.95, boxColor, MAT_WET);
+  deliveryBox.position.set(0, 1.55, -1.05);
+  root.add(deliveryBox);
+
+  const riderShirt = pick([0x2266cc, 0xd93829, 0x283242, 0xffaa11]);
+  const riderTorso = makeVoxelPart(0.65, 0.85, 0.42, riderShirt);
+  riderTorso.position.set(0, 1.65, -0.1);
+  riderTorso.rotation.x = 0.2;
+  root.add(riderTorso);
+
+  const riderHead = makeVoxelPart(0.55, 0.55, 0.55, 0xf2c29b);
+  riderHead.position.set(0, 2.32, 0.02);
+  root.add(riderHead);
+
+  const helmet = makeVoxelPart(0.64, 0.38, 0.64, helmetColor, MAT_WET);
+  helmet.position.set(0, 2.52, 0.02);
+  root.add(helmet);
+
+  const armL = makeVoxelPart(0.22, 0.22, 0.75, riderShirt);
+  armL.position.set(-0.42, 1.85, 0.32);
+  root.add(armL);
+  const armR = makeVoxelPart(0.22, 0.22, 0.75, riderShirt);
+  armR.position.set(0.42, 1.85, 0.32);
+  root.add(armR);
+
+  return root;
+}
+
+const animatedWalkers = [];
+const animatedVendorsAndCustomers = [];
+const animatedDiners = [];
+const animatedScooters = [];
+
+function populateLivingEntities() {
+  const shirtPalette = [
+    0xd94452, 0x3b82f6, 0x10b981, 0xf59e0b, 0x8b5cf6,
+    0xec4899, 0xe2e8f0, 0x334155, 0x06b6d4, 0xeab308
+  ];
+  const pantsPalette = [0x1e293b, 0x334155, 0x1f2430, 0x3b2f2f, 0x27364f];
+  const umbrellaPalette = [0x00e5ff, 0xff2277, 0xffcc22, 0xa855f7, 0xffffff];
+
+  const walkerPaths = [
+    new THREE.CatmullRomCurve3([
+      new THREE.Vector3(-48, 0.5, -0.5),
+      new THREE.Vector3(-18, 0.5, -0.2),
+      new THREE.Vector3(14,  0.5, -0.5),
+      new THREE.Vector3(46,  0.5, -0.2),
+      new THREE.Vector3(46,  0.5, 9.2),
+      new THREE.Vector3(16,  0.5, 9.5),
+      new THREE.Vector3(-16, 0.5, 9.2),
+      new THREE.Vector3(-48, 0.5, 9.2)
+    ], true, 'centripetal'),
+    new THREE.CatmullRomCurve3([
+      new THREE.Vector3(-2.5, 0.5, -40),
+      new THREE.Vector3(-2.0, 0.5, -18),
+      new THREE.Vector3(-3.0, 0.5, 2),
+      new THREE.Vector3(-13,  0.5, 18),
+      new THREE.Vector3(-13,  0.5, 36),
+      new THREE.Vector3(13,   0.5, 36),
+      new THREE.Vector3(13,   0.5, 16),
+      new THREE.Vector3(5.5,  0.5, 2),
+      new THREE.Vector3(5.5,  0.5, -18),
+      new THREE.Vector3(5.0,  0.5, -40)
+    ], true, 'centripetal'),
+    new THREE.CatmullRomCurve3([
+      new THREE.Vector3(-38, 0.5, 1.0),
+      new THREE.Vector3(-8,  0.5, 1.5),
+      new THREE.Vector3(0,   0.5, 20),
+      new THREE.Vector3(14,  0.5, 20),
+      new THREE.Vector3(38,  0.5, 7.5),
+      new THREE.Vector3(10,  0.5, 7.0),
+      new THREE.Vector3(-20, 0.5, 7.5)
+    ], true, 'centripetal')
+  ];
+
+  for (let i = 0; i < 24; i++) {
+    const curve = walkerPaths[i % walkerPaths.length];
+    const hasUmbrella = (i % 3 === 0);
+    const hasTray = (!hasUmbrella && i % 2 === 1);
+    const person = createVoxelPerson({
+      shirtColor: pick(shirtPalette),
+      pantsColor: pick(pantsPalette),
+      hasUmbrella,
+      umbrellaColor: pick(umbrellaPalette),
+      hasTray
+    });
+    scene.add(person.root);
+    animatedWalkers.push({
+      person,
+      curve,
+      u: wrapU(i / 24 + rand() * 0.04),
+      speed: randRange(0.016, 0.024) * (i % 2 === 0 ? 1 : -1),
+      phase: rand() * Math.PI * 2
+    });
+  }
+
+  for (let i = 0; i < vendorPositions.length; i++) {
+    const vp = vendorPositions[i];
+    const vendor = createVoxelPerson({
+      shirtColor: pick(shirtPalette),
+      pantsColor: 0x1e293b,
+      hasApron: true
+    });
+    vendor.root.position.set(vp.x, vp.y, vp.z);
+    vendor.root.rotation.y = vp.facingZ > 0 ? 0 : Math.PI;
+    scene.add(vendor.root);
+
+    const customer = createVoxelPerson({
+      shirtColor: pick(shirtPalette),
+      pantsColor: pick(pantsPalette),
+      hasTray: (i % 2 === 0)
+    });
+    customer.root.position.set(vp.custX, 0.5, vp.custZ);
+    customer.root.rotation.y = vp.facingZ > 0 ? Math.PI : 0;
+    scene.add(customer.root);
+
+    animatedVendorsAndCustomers.push({
+      vendor,
+      customer,
+      baseX: vp.x,
+      phase: i * 1.3
+    });
+  }
+
+  for (let i = 0; i < seatedDinerSpots.length; i++) {
+    const sp = seatedDinerSpots[i];
+    const diner = createVoxelPerson({
+      shirtColor: pick(shirtPalette),
+      pantsColor: pick(pantsPalette),
+      seated: true,
+      hasTray: true
+    });
+    diner.root.position.set(sp.x, sp.y, sp.z);
+    diner.root.rotation.y = sp.rotY;
+    scene.add(diner.root);
+    animatedDiners.push({
+      diner,
+      phase: i * 0.9
+    });
+  }
+
+  const scooterPath1 = new THREE.CatmullRomCurve3([
+    new THREE.Vector3(-54, 0.5, 5.5),
+    new THREE.Vector3(-26, 0.5, 4.8),
+    new THREE.Vector3(-4,  0.5, 5.8),
+    new THREE.Vector3(22,  0.5, 4.6),
+    new THREE.Vector3(52,  0.5, 5.5),
+    new THREE.Vector3(52,  0.5, 2.0),
+    new THREE.Vector3(24,  0.5, 2.6),
+    new THREE.Vector3(-2,  0.5, 1.8),
+    new THREE.Vector3(-28, 0.5, 2.8),
+    new THREE.Vector3(-54, 0.5, 2.0)
+  ], true, 'centripetal');
+
+  const scooterPath2 = new THREE.CatmullRomCurve3([
+    new THREE.Vector3(1.5, 0.5, -42),
+    new THREE.Vector3(2.2, 0.5, -20),
+    new THREE.Vector3(1.8, 0.5, 3.0),
+    new THREE.Vector3(-24, 0.5, 4.2),
+    new THREE.Vector3(-46, 0.5, 3.6),
+    new THREE.Vector3(-22, 0.5, 6.8),
+    new THREE.Vector3(18,  0.5, 6.2),
+    new THREE.Vector3(44,  0.5, 4.5),
+    new THREE.Vector3(16,  0.5, 2.2),
+    new THREE.Vector3(3.2, 0.5, -18)
+  ], true, 'centripetal');
+
+  const scooterConfigs = [
+    { bodyColor: 0xffcc00, boxColor: 0xffbb00, helmetColor: 0xffcc00, curve: scooterPath1, u: 0.05, speed: 0.042 },
+    { bodyColor: 0x00b4ff, boxColor: 0x0099ee, helmetColor: 0x00b4ff, curve: scooterPath1, u: 0.38, speed: 0.045 },
+    { bodyColor: 0xe63946, boxColor: 0x2b2d42, helmetColor: 0xf1faee, curve: scooterPath1, u: 0.72, speed: 0.040 },
+    { bodyColor: 0xffcc00, boxColor: 0xffbb00, helmetColor: 0xffcc00, curve: scooterPath2, u: 0.15, speed: 0.038 },
+    { bodyColor: 0x2ec4b6, boxColor: 0x00b4ff, helmetColor: 0xffffff, curve: scooterPath2, u: 0.52, speed: 0.041 },
+    { bodyColor: 0xf8f9fa, boxColor: 0xffcc00, helmetColor: 0xffcc00, curve: scooterPath2, u: 0.85, speed: 0.039 }
+  ];
+
+  for (const cfg of scooterConfigs) {
+    const mesh = createVoxelScooter(cfg);
+    scene.add(mesh);
+    animatedScooters.push({
+      mesh,
+      curve: cfg.curve,
+      u: cfg.u,
+      speed: cfg.speed
+    });
+  }
+}
+
+// ============================================================================
+// 12. DYNAMIC VOXEL PARTICLES: LANTERNS, WOK FLAMES, STEAM, RAIN & DROPLETS
+// ============================================================================
+let lanternBodyInst = null;
+let lanternCapInst = null;
+let acFanInst = null;
+let flameInst = null;
+let steamInst = null;
+let rainInst = null;
+let splashInst = null;
+let flickerWindowInst = null;
+
+const steamParticles = [];
+const rainDrops = [];
+const splashDrops = [];
+
+function initDynamicVoxelSystems() {
+  if (swayingLanterns.length > 0) {
+    lanternBodyInst = new THREE.InstancedMesh(
+      unitBoxGeo,
+      new THREE.MeshBasicMaterial({ color: 0xffffff, toneMapped: false }),
+      swayingLanterns.length
+    );
+    lanternCapInst = new THREE.InstancedMesh(
+      unitBoxGeo,
+      new THREE.MeshBasicMaterial({ color: new THREE.Color(0xffcc33).multiplyScalar(1.35), toneMapped: false }),
+      swayingLanterns.length * 2
+    );
+    for (let i = 0; i < swayingLanterns.length; i++) {
+      const c = new THREE.Color(swayingLanterns[i].color).multiplyScalar(1.65);
+      lanternBodyInst.setColorAt(i, c);
+    }
+    lanternBodyInst.instanceColor.needsUpdate = true;
+    scene.add(lanternBodyInst);
+    scene.add(lanternCapInst);
+  }
+
+  if (acFans.length > 0) {
+    acFanInst = new THREE.InstancedMesh(
+      unitBoxGeo,
+      new THREE.MeshStandardMaterial({ color: 0x6c7a8f, roughness: 0.4 }),
+      acFans.length
+    );
+    scene.add(acFanInst);
+  }
+
+  const flameCount = wokFlames.length * 6;
+  if (flameCount > 0) {
+    flameInst = new THREE.InstancedMesh(
+      unitBoxGeo,
+      new THREE.MeshBasicMaterial({ color: 0xffffff, toneMapped: false }),
+      flameCount
+    );
+    for (let i = 0; i < flameCount; i++) {
+      const fc = new THREE.Color(i % 2 === 0 ? 0xff6611 : 0xffcc22).multiplyScalar(1.85);
+      flameInst.setColorAt(i, fc);
+    }
+    flameInst.instanceColor.needsUpdate = true;
+    scene.add(flameInst);
+  }
+
+  const totalSteam = 240;
+  steamInst = new THREE.InstancedMesh(
+    unitBoxGeo,
+    new THREE.MeshBasicMaterial({
+      color: 0xdce8f8,
+      transparent: true,
+      opacity: 0.24,
+      depthWrite: false
+    }),
+    totalSteam
+  );
+  for (let i = 0; i < totalSteam; i++) {
+    const src = steamSources[i % steamSources.length];
+    const c = new THREE.Color(src.color);
+    steamInst.setColorAt(i, c);
+    steamParticles.push({
+      src,
+      age: rand() * 3.5,
+      maxAge: randRange(2.4, 4.2),
+      vx: randRange(-0.32, 0.32),
+      vz: randRange(-0.32, 0.32),
+      vy: randRange(1.3, 2.2),
+      rotSpeed: randRange(-1.4, 1.4)
+    });
+  }
+  steamInst.instanceColor.needsUpdate = true;
+  scene.add(steamInst);
+
+  const rainCount = 300;
+  rainInst = new THREE.InstancedMesh(
+    unitBoxGeo,
+    new THREE.MeshBasicMaterial({
+      color: 0x7cb8ff,
+      transparent: true,
+      opacity: 0.28,
+      depthWrite: false
+    }),
+    rainCount
+  );
+  for (let i = 0; i < rainCount; i++) {
+    rainDrops.push({
+      x: randRange(-54, 54),
+      y: randRange(1, 68),
+      z: randRange(-46, 46),
+      speed: randRange(30, 42)
+    });
+  }
+  scene.add(rainInst);
+
+  const splashCount = 90;
+  splashInst = new THREE.InstancedMesh(
+    unitBoxGeo,
+    new THREE.MeshBasicMaterial({
+      color: 0x66ccff,
+      transparent: true,
+      opacity: 0.32,
+      depthWrite: false
+    }),
+    splashCount
+  );
+  for (let i = 0; i < splashCount; i++) {
+    const pz = pick(puddleZones);
+    splashDrops.push({
+      x: pz.x + randRange(-pz.rx * 0.8, pz.rx * 0.8),
+      z: pz.z + randRange(-pz.rz * 0.8, pz.rz * 0.8),
+      age: rand() * 0.9,
+      period: randRange(0.45, 0.85)
+    });
+  }
+  scene.add(splashInst);
+
+  if (flickeringWindows.length > 0) {
+    flickerWindowInst = new THREE.InstancedMesh(
+      unitBoxGeo,
+      new THREE.MeshBasicMaterial({ color: 0xffffff, toneMapped: false }),
+      flickeringWindows.length
+    );
+    scene.add(flickerWindowInst);
+  }
+}
+
+// ============================================================================
+// 13. LIGHTING & POST-PROCESSING (TUNED BLOOM + CINEMATIC COLOR GRADING)
+// ============================================================================
+const dynamicPointLights = [];
+
+function setupLighting() {
+  const hemiLight = new THREE.HemisphereLight(0x4666a6, 0x3b2416, 0.95);
+  scene.add(hemiLight);
+
+  const dirLight = new THREE.DirectionalLight(0x7096d6, 0.95);
+  dirLight.position.set(-45, 95, 55);
+  dirLight.castShadow = true;
+  dirLight.shadow.mapSize.width = 2048;
+  dirLight.shadow.mapSize.height = 2048;
+  dirLight.shadow.camera.near = 10;
+  dirLight.shadow.camera.far = 220;
+  const d = 68;
+  dirLight.shadow.camera.left = -d;
+  dirLight.shadow.camera.right = d;
+  dirLight.shadow.camera.top = d;
+  dirLight.shadow.camera.bottom = -d;
+  dirLight.shadow.bias = -0.0005;
+  scene.add(dirLight);
+
+  const lightSpecs = [
+    { x: -42, y: 6.5, z: 1, color: 0xff7722, intensity: 30, dist: 26, flicker: true },
+    { x: -24, y: 6.5, z: 1, color: 0xffaa44, intensity: 28, dist: 26, flicker: false },
+    { x: 18,  y: 6.5, z: 1, color: 0x00e5ff, intensity: 28, dist: 26, flicker: false },
+    { x: 36,  y: 6.5, z: 1, color: 0xff8833, intensity: 30, dist: 26, flicker: true },
+    { x: 2,   y: 10,  z: -12, color: 0xff1e77, intensity: 32, dist: 28, flicker: true },
+    { x: 2,   y: 11,  z: -26, color: 0x00e5ff, intensity: 32, dist: 28, flicker: false },
+    { x: 2,   y: 9,   z: -38, color: 0xff4422, intensity: 26, dist: 24, flicker: false },
+    { x: 0,   y: 8,   z: 20, color: 0xff9933, intensity: 32, dist: 30, flicker: false },
+    { x: 1,   y: 12,  z: 38, color: 0xffaa22, intensity: 32, dist: 30, flicker: false },
+    { x: -38, y: 8,   z: 18, color: 0xffcc66, intensity: 28, dist: 26, flicker: false },
+    { x: 38,  y: 8,   z: 18, color: 0x00e5ff, intensity: 28, dist: 26, flicker: true }
+  ];
+
+  for (const ls of lightSpecs) {
+    const pl = new THREE.PointLight(ls.color, ls.intensity, ls.dist, 1.5);
+    pl.position.set(ls.x, ls.y, ls.z);
+    scene.add(pl);
+    if (ls.flicker) {
+      dynamicPointLights.push({
+        light: pl,
+        baseIntensity: ls.intensity,
+        phase: rand() * 10
+      });
+    }
+  }
+}
+
+const composer = new EffectComposer(renderer);
+const renderPass = new RenderPass(scene, camera);
+composer.addPass(renderPass);
+
+const bloomPass = new UnrealBloomPass(
+  new THREE.Vector2(window.innerWidth, window.innerHeight),
+  0.30, // strength
+  0.34, // radius
+  0.92  // threshold
+);
+composer.addPass(bloomPass);
+
+const GradingShader = {
+  uniforms: {
+    tDiffuse: { value: null }
+  },
+  vertexShader: `
+    varying vec2 vUv;
+    void main() {
+      vUv = uv;
+      gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+    }
+  `,
+  fragmentShader: `
+    uniform sampler2D tDiffuse;
+    varying vec2 vUv;
+    void main() {
+      vec4 tex = texture2D(tDiffuse, vUv);
+      vec2 d = vUv - 0.5;
+      float vig = 1.0 - dot(d, d) * 0.26;
+      vec3 col = tex.rgb * clamp(vig, 0.78, 1.0);
+      gl_FragColor = vec4(col, tex.a);
+    }
+  `
+};
+composer.addPass(new ShaderPass(GradingShader));
+composer.addPass(new OutputPass());
+
+// ============================================================================
+// 14. 30-SECOND SEAMLESS LOOPING CINEMATIC CAMERA FLYTHROUGH & 'C' TOGGLE
+// ============================================================================
+const LOOP_DURATION = 30.0;
+let cinematicMode = true;
+let cinematicTime = 0.0;
+
+// 10 synchronized keyframes using getPoint(u) so position and target keyframes match 1-to-1!
+const cameraPosCurve = new THREE.CatmullRomCurve3([
+  new THREE.Vector3(1,   29, 64),  // 0.0s (u=0.0): Hero elevated view over archway, plaza, alley & towers
+  new THREE.Vector3(24,  23, 36),  // 3.0s (u=0.1): High sweep across open South-East dining plaza
+  new THREE.Vector3(36,  7.6, 5.8),// 6.0s (u=0.2): Swooping into East end of Main Market Street corridor
+  new THREE.Vector3(16,  6.8, 5.8),// 9.0s (u=0.3): Street-level glide past sizzling woks, steamers & scooters
+  new THREE.Vector3(2.0, 6.8, 9.0),// 12.0s (u=0.4): Turning North at wet intersection into the Neon Alley
+  new THREE.Vector3(2.0, 6.6, -4.0),// 15.0s (u=0.5): Inside the Neon Alley beneath swaying red lanterns
+  new THREE.Vector3(2.0, 7.8, -11.0),// 18.0s (u=0.6): Looking up the neon canyon below the lantern canopy
+  new THREE.Vector3(2.0, 16.5, 9.0),// 21.0s (u=0.7): Backing smoothly out along alley centerline to open plaza
+  new THREE.Vector3(-38, 22,  24), // 24.0s (u=0.8): Sweeping over West rooftop beer garden & convenience store
+  new THREE.Vector3(-34, 29,  50)  // 27.0s (u=0.9): High panoramic diorama arc returning to 0.0s
+], true, 'centripetal');
+
+const cameraTargetCurve = new THREE.CatmullRomCurve3([
+  new THREE.Vector3(1,   10, 0),   // 0.0s (u=0.0): Center of market, archway & background towers
+  new THREE.Vector3(-2,  9,  4),   // 3.0s (u=0.1): Bustling outdoor dining plaza & food stalls
+  new THREE.Vector3(-16, 6.5, 2),  // 6.0s (u=0.2): Looking straight down the glowing street food avenue
+  new THREE.Vector3(-22, 6.5, 0),  // 9.0s (u=0.3): Focusing on food stalls, scooters & wet reflections
+  new THREE.Vector3(2,   11, -24), // 12.0s (u=0.4): Looking straight down the narrow Neon & Lantern Alley
+  new THREE.Vector3(2,   13, -34), // 15.0s (u=0.5): Framing Chinese neon signs & end-cap hotpot shop
+  new THREE.Vector3(2,   21, -38), // 18.0s (u=0.6): Looking up at layered neon signs & residential high-rises
+  new THREE.Vector3(-12, 10, -2),  // 21.0s (u=0.7): Looking across the North-West shopfronts & stalls
+  new THREE.Vector3(2,   8,  6),   // 24.0s (u=0.8): Looking across the intersection & dining tables
+  new THREE.Vector3(1,   10, 0)    // 27.0s (u=0.9): Returning gaze to the heart of the diorama
+], true, 'centripetal');
+
+window.addEventListener('keydown', (e) => {
+  if (e.key === 'c' || e.key === 'C' || e.code === 'KeyC') {
+    cinematicMode = !cinematicMode;
+    controls.enabled = !cinematicMode;
+    if (!cinematicMode) {
+      const u = wrapU(cinematicTime / LOOP_DURATION);
+      cameraTargetCurve.getPoint(u, controls.target);
+      controls.update();
+    }
+  }
+});
+
+window.addEventListener('resize', () => {
+  camera.aspect = window.innerWidth / window.innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(window.innerWidth, window.innerHeight);
+  composer.setSize(window.innerWidth, window.innerHeight);
+});
+
+// ============================================================================
+// 15. BUILD SCENE & RUN ANIMATION LOOP
+// ============================================================================
+buildDioramaBaseAndStreets();
+buildAllBuildings();
+buildAllNeonsWiresAndLanterns();
+buildAllStallsAndProps();
+buildInstancedWorldMeshes();
+buildWetGroundReflections();
+populateLivingEntities();
+initDynamicVoxelSystems();
+setupLighting();
+
+const _dummy = new THREE.Object3D();
+const _pos = new THREE.Vector3();
+const _tangent = new THREE.Vector3();
+const _prevTan = new THREE.Vector3();
+const _color = new THREE.Color();
+
+let lastTime = null;
+
+function animate(now) {
+  requestAnimationFrame(animate);
+
+  if (lastTime === null) lastTime = now;
+  const dt = clamp((now - lastTime) * 0.001, 0.0, 0.05);
+  lastTime = now;
+  const elapsed = now * 0.001;
+
+  // 1. Update Camera (30s Seamless Loop or Free Orbit)
+  if (cinematicMode) {
+    cinematicTime = (cinematicTime + dt) % LOOP_DURATION;
+    const u = wrapU(cinematicTime / LOOP_DURATION);
+    cameraPosCurve.getPoint(u, camera.position);
+    cameraTargetCurve.getPoint(u, _pos);
+    camera.lookAt(_pos);
+  } else {
+    controls.update();
+  }
+
+  // 2. Animate Walking Pedestrians
+  for (let i = 0; i < animatedWalkers.length; i++) {
+    const w = animatedWalkers[i];
+    w.u = wrapU(w.u + w.speed * dt);
+    w.curve.getPointAt(w.u, _pos);
+    w.curve.getTangentAt(w.u, _tangent);
+
+    const stride = elapsed * 8.5 + w.phase;
+    w.person.root.position.set(_pos.x, _pos.y + Math.abs(Math.sin(stride)) * 0.08, _pos.z);
+    const dirSign = w.speed >= 0 ? 1 : -1;
+    w.person.root.rotation.y = Math.atan2(_tangent.x * dirSign, _tangent.z * dirSign);
+
+    const swing = Math.sin(stride) * 0.55;
+    w.person.leftLegPivot.rotation.x = swing;
+    w.person.rightLegPivot.rotation.x = -swing;
+    w.person.leftArmPivot.rotation.x = -swing * 0.8;
+    if (!w.person.hasUmbrella && !w.person.hasTray) {
+      w.person.rightArmPivot.rotation.x = swing * 0.8;
+    }
+    w.person.headGroup.rotation.y = Math.sin(elapsed * 1.8 + w.phase) * 0.25;
+  }
+
+  // 3. Animate Vendors & Bargaining Customers
+  for (let i = 0; i < animatedVendorsAndCustomers.length; i++) {
+    const vc = animatedVendorsAndCustomers[i];
+    const t = elapsed * 4.5 + vc.phase;
+    vc.vendor.root.position.x = vc.baseX + Math.sin(t * 0.4) * 0.45;
+    vc.vendor.rightArmPivot.rotation.x = -0.9 + Math.sin(t * 2.2) * 0.45;
+    vc.vendor.leftArmPivot.rotation.x = -0.4 + Math.cos(t * 1.8) * 0.25;
+    vc.vendor.headGroup.rotation.y = Math.sin(t * 0.7) * 0.3;
+
+    vc.customer.rightArmPivot.rotation.x = -0.6 + Math.sin(t * 1.5 + 1.0) * 0.4;
+    vc.customer.headGroup.rotation.x = Math.sin(t * 2.0) * 0.12;
+    vc.customer.headGroup.rotation.y = Math.cos(t * 0.9) * 0.22;
+  }
+
+  // 4. Animate Seated Diners Eating & Toasting
+  for (let i = 0; i < animatedDiners.length; i++) {
+    const d = animatedDiners[i];
+    const t = elapsed * 3.2 + d.phase;
+    d.diner.rightArmPivot.rotation.x = -0.95 + Math.sin(t) * 0.35;
+    d.diner.leftArmPivot.rotation.x = -0.65 + Math.cos(t * 0.8) * 0.2;
+    d.diner.headGroup.rotation.x = Math.max(0, Math.sin(t)) * 0.22;
+    d.diner.headGroup.rotation.y = Math.sin(t * 0.5) * 0.28;
+  }
+
+  // 5. Animate Weaving Scooters
+  for (let i = 0; i < animatedScooters.length; i++) {
+    const sc = animatedScooters[i];
+    const prevU = wrapU(sc.u);
+    sc.u = wrapU(sc.u + sc.speed * dt);
+    sc.curve.getPointAt(sc.u, _pos);
+    sc.curve.getTangentAt(sc.u, _tangent);
+    sc.curve.getTangentAt(prevU, _prevTan);
+
+    const turnRate = (_tangent.x * _prevTan.z - _tangent.z * _prevTan.x);
+
+    sc.mesh.position.set(_pos.x, _pos.y + Math.sin(elapsed * 22 + i) * 0.03, _pos.z);
+    sc.mesh.rotation.y = Math.atan2(_tangent.x, _tangent.z);
+    sc.mesh.rotation.z = clamp(turnRate * 4.5, -0.22, 0.22);
+  }
+
+  // 6. Animate Swaying Paper Lanterns
+  if (lanternBodyInst) {
+    for (let i = 0; i < swayingLanterns.length; i++) {
+      const l = swayingLanterns[i];
+      const swayX = Math.sin(elapsed * 1.9 + l.phase) * 0.14;
+      const swayZ = Math.cos(elapsed * 1.5 + l.phase) * 0.10;
+      _dummy.position.set(l.x + swayX, l.y, l.z + swayZ);
+      _dummy.rotation.set(swayZ * 0.8, 0, -swayX * 0.8);
+      _dummy.scale.set(0.74, 0.86, 0.74);
+      _dummy.updateMatrix();
+      lanternBodyInst.setMatrixAt(i, _dummy.matrix);
+
+      _dummy.position.set(l.x + swayX * 0.6, l.y + 0.48, l.z + swayZ * 0.6);
+      _dummy.scale.set(0.44, 0.15, 0.44);
+      _dummy.updateMatrix();
+      lanternCapInst.setMatrixAt(i * 2, _dummy.matrix);
+
+      _dummy.position.set(l.x + swayX * 1.3, l.y - 0.54, l.z + swayZ * 1.3);
+      _dummy.scale.set(0.20, 0.32, 0.20);
+      _dummy.updateMatrix();
+      lanternCapInst.setMatrixAt(i * 2 + 1, _dummy.matrix);
+    }
+    lanternBodyInst.instanceMatrix.needsUpdate = true;
+    lanternCapInst.instanceMatrix.needsUpdate = true;
+  }
+
+  // 7. Animate Spinning AC Unit Fans
+  if (acFanInst) {
+    for (let i = 0; i < acFans.length; i++) {
+      const f = acFans[i];
+      _dummy.position.set(f.x, f.y, f.z);
+      const angle = elapsed * 9.0 + i;
+      if (f.axis === 'z') {
+        _dummy.rotation.set(0, 0, angle);
+        _dummy.scale.set(0.65, 0.16, 0.08);
+      } else {
+        _dummy.rotation.set(angle, 0, 0);
+        _dummy.scale.set(0.08, 0.16, 0.65);
+      }
+      _dummy.updateMatrix();
+      acFanInst.setMatrixAt(i, _dummy.matrix);
+    }
+    acFanInst.instanceMatrix.needsUpdate = true;
+  }
+
+  // 8. Animate Wok & BBQ Flames
+  if (flameInst) {
+    let idx = 0;
+    for (let i = 0; i < wokFlames.length; i++) {
+      const wf = wokFlames[i];
+      for (let k = 0; k < 6; k++) {
+        const phase = elapsed * 14.0 + i * 3.1 + k * 1.7;
+        const fx = wf.x + Math.sin(phase) * 0.32;
+        const fy = wf.y + ((phase * 0.25) % 1.0) * 1.0;
+        const fz = wf.z + Math.cos(phase * 1.3) * 0.25;
+        const s = (1.0 - ((phase * 0.25) % 1.0)) * 0.36 + 0.10;
+        _dummy.position.set(fx, fy, fz);
+        _dummy.rotation.set(phase, phase * 0.7, 0);
+        _dummy.scale.set(s, s * 1.35, s);
+        _dummy.updateMatrix();
+        flameInst.setMatrixAt(idx++, _dummy.matrix);
+      }
+    }
+    flameInst.instanceMatrix.needsUpdate = true;
+  }
+
+  // 9. Animate Rising Steam & Smoke Voxel Plumes
+  if (steamInst) {
+    for (let i = 0; i < steamParticles.length; i++) {
+      const sp = steamParticles[i];
+      sp.age += dt * sp.src.rate;
+      if (sp.age >= sp.maxAge) {
+        sp.age = 0;
+      }
+      const life = sp.age / sp.maxAge;
+      const sx = sp.src.x + sp.vx * sp.age + Math.sin(elapsed * 1.6 + i) * 0.32 * life;
+      const sy = sp.src.y + sp.vy * sp.age;
+      const sz = sp.src.z + sp.vz * sp.age + Math.cos(elapsed * 1.4 + i) * 0.32 * life;
+      const scale = Math.sin(life * Math.PI) * (0.38 + life * 0.72);
+
+      _dummy.position.set(sx, sy, sz);
+      _dummy.rotation.set(0, sp.age * sp.rotSpeed, 0);
+      _dummy.scale.set(scale, scale * 0.85, scale);
+      _dummy.updateMatrix();
+      steamInst.setMatrixAt(i, _dummy.matrix);
+    }
+    steamInst.instanceMatrix.needsUpdate = true;
+  }
+
+  // 10. Animate Falling Rain Streaks & Tiny Puddle Droplets
+  if (rainInst) {
+    for (let i = 0; i < rainDrops.length; i++) {
+      const r = rainDrops[i];
+      r.y -= r.speed * dt;
+      r.x += 1.5 * dt;
+      if (r.y < 0.8) {
+        r.y = 66;
+        r.x = randRange(-54, 54);
+      }
+      _dummy.position.set(r.x, r.y, r.z);
+      _dummy.rotation.set(0, 0, -0.04);
+      _dummy.scale.set(0.045, 1.25, 0.045);
+      _dummy.updateMatrix();
+      rainInst.setMatrixAt(i, _dummy.matrix);
+    }
+    rainInst.instanceMatrix.needsUpdate = true;
+  }
+
+  if (splashInst) {
+    for (let i = 0; i < splashDrops.length; i++) {
+      const sd = splashDrops[i];
+      sd.age = (sd.age + dt) % sd.period;
+      const t = sd.age / sd.period;
+      const hop = Math.sin(t * Math.PI) * 0.35;
+      const s = (1.0 - t) * 0.18 + 0.05;
+      _dummy.position.set(sd.x, 0.52 + hop, sd.z);
+      _dummy.rotation.set(0, t * 3.0, 0);
+      _dummy.scale.set(s, s, s);
+      _dummy.updateMatrix();
+      splashInst.setMatrixAt(i, _dummy.matrix);
+    }
+    splashInst.instanceMatrix.needsUpdate = true;
+  }
+
+  // 11. Animate Flickering Tower Windows & PointLights
+  if (flickerWindowInst) {
+    for (let i = 0; i < flickeringWindows.length; i++) {
+      const fw = flickeringWindows[i];
+      const wave = Math.sin(elapsed * fw.speed + fw.phase) + Math.sin(elapsed * fw.speed * 2.3);
+      const bright = wave > -0.8 ? (1.1 + 0.3 * Math.sin(elapsed * 11 + i)) : 0.15;
+      _dummy.position.set(fw.x, fw.y, fw.z);
+      _dummy.rotation.set(0, 0, 0);
+      _dummy.scale.set(fw.sx, fw.sy, fw.sz);
+      _dummy.updateMatrix();
+      flickerWindowInst.setMatrixAt(i, _dummy.matrix);
+      _color.setHex(fw.baseColor).multiplyScalar(bright);
+      flickerWindowInst.setColorAt(i, _color);
+    }
+    flickerWindowInst.instanceMatrix.needsUpdate = true;
+    flickerWindowInst.instanceColor.needsUpdate = true;
+  }
+
+  for (let i = 0; i < dynamicPointLights.length; i++) {
+    const dl = dynamicPointLights[i];
+    dl.light.intensity = dl.baseIntensity * (0.88 + 0.16 * Math.sin(elapsed * 12.0 + dl.phase));
+  }
+
+  composer.render();
+}
+
+requestAnimationFrame(animate);
+</script>
+</body>
+</html>
